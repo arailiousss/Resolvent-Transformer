@@ -76,13 +76,16 @@ pub fn build(b: *std.Build) void {
     assemble_pk_cubin.addArg("-o");
     const pk_cubin_file = assemble_pk_cubin.addOutputFileArg("pk_sm120a.cubin");
 
+    const has_debian_lib = if (std.Io.Dir.accessAbsolute(b.graph.io, "/usr/lib/x86_64-linux-gnu", .{})) true else |_| false;
+    const has_usr_local_cuda_lib = if (std.Io.Dir.accessAbsolute(b.graph.io, "/usr/local/cuda/lib64", .{})) true else |_| false;
+
     const addCudaDeps = struct {
-        fn apply(mod: *std.Build.Module, cubin: std.Build.LazyPath, ptx: std.Build.LazyPath, vendor_cuda: bool) void {
+        fn apply(mod: *std.Build.Module, cubin: std.Build.LazyPath, ptx: std.Build.LazyPath, vendor_cuda: bool, debian_lib: bool, cuda_lib: bool) void {
             mod.addAnonymousImport("resolvent_sm120a_cubin", .{ .root_source_file = cubin });
             mod.addAnonymousImport("resolvent_sm120a_ptx", .{ .root_source_file = ptx });
             mod.addLibraryPath(.{ .cwd_relative = "/usr/lib" });
-            mod.addLibraryPath(.{ .cwd_relative = "/usr/lib/x86_64-linux-gnu" });
-            mod.addLibraryPath(.{ .cwd_relative = "/usr/local/cuda/lib64" });
+            if (debian_lib) mod.addLibraryPath(.{ .cwd_relative = "/usr/lib/x86_64-linux-gnu" });
+            if (cuda_lib) mod.addLibraryPath(.{ .cwd_relative = "/usr/local/cuda/lib64" });
             mod.linkSystemLibrary("cuda", .{});
             if (vendor_cuda) {
                 mod.addLibraryPath(.{ .cwd_relative = "vendor/cuda" });
@@ -90,7 +93,7 @@ pub fn build(b: *std.Build) void {
                 mod.addObjectFile(.{ .cwd_relative = "vendor/cuda/libcublas.so.13" });
                 mod.addObjectFile(.{ .cwd_relative = "vendor/cuda/libcublasLt.so.13" });
             } else {
-                mod.addRPath(.{ .cwd_relative = "/usr/local/cuda/lib64" });
+                if (cuda_lib) mod.addRPath(.{ .cwd_relative = "/usr/local/cuda/lib64" });
                 mod.linkSystemLibrary("cublas", .{});
                 mod.linkSystemLibrary("cublasLt", .{});
             }
@@ -104,7 +107,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    addCudaDeps(prove_mod, cubin_file, ptx_file, has_vendor_cuda);
+    addCudaDeps(prove_mod, cubin_file, ptx_file, has_vendor_cuda, has_debian_lib, has_usr_local_cuda_lib);
 
     const prove_exe = b.addExecutable(.{
         .name = "resolvent-prove",
@@ -126,7 +129,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    addCudaDeps(radam_prove_mod, cubin_file, ptx_file, has_vendor_cuda);
+    addCudaDeps(radam_prove_mod, cubin_file, ptx_file, has_vendor_cuda, has_debian_lib, has_usr_local_cuda_lib);
     const radam_prove_exe = b.addExecutable(.{
         .name = "resolvent-adam-prove",
         .root_module = radam_prove_mod,
@@ -141,7 +144,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    addCudaDeps(train_mod, cubin_file, ptx_file, has_vendor_cuda);
+    addCudaDeps(train_mod, cubin_file, ptx_file, has_vendor_cuda, has_debian_lib, has_usr_local_cuda_lib);
     train_mod.addAnonymousImport("mslot_sm120a_cubin", .{ .root_source_file = mslot_cubin_file });
     train_mod.addAnonymousImport("pk_sm120a_cubin", .{ .root_source_file = pk_cubin_file });
 
@@ -185,7 +188,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    addCudaDeps(probes_mod, cubin_file, ptx_file, has_vendor_cuda);
+    addCudaDeps(probes_mod, cubin_file, ptx_file, has_vendor_cuda, has_debian_lib, has_usr_local_cuda_lib);
 
     const probes_exe = b.addExecutable(.{
         .name = "resolvent-probes",
@@ -207,7 +210,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    addCudaDeps(mslot_mod, cubin_file, ptx_file, has_vendor_cuda);
+    addCudaDeps(mslot_mod, cubin_file, ptx_file, has_vendor_cuda, has_debian_lib, has_usr_local_cuda_lib);
     mslot_mod.addAnonymousImport("mslot_sm120a_cubin", .{ .root_source_file = mslot_cubin_file });
     mslot_mod.addAnonymousImport("pk_sm120a_cubin", .{ .root_source_file = pk_cubin_file });
 
@@ -225,7 +228,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    addCudaDeps(pk_prove_mod, cubin_file, ptx_file, has_vendor_cuda);
+    addCudaDeps(pk_prove_mod, cubin_file, ptx_file, has_vendor_cuda, has_debian_lib, has_usr_local_cuda_lib);
     pk_prove_mod.addAnonymousImport("mslot_sm120a_cubin", .{ .root_source_file = mslot_cubin_file });
     pk_prove_mod.addAnonymousImport("pk_sm120a_cubin", .{ .root_source_file = pk_cubin_file });
 
