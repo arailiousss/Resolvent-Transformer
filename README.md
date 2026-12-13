@@ -3,7 +3,7 @@
 A minimal, byte-level sequence architecture built from scratch in **Pure Zig** (`nvptx64-cuda` targeting Blackwell `sm_120a` + direct `libcuda` / `libcublas`, zero Python or PyTorch in training or inference).
 
 - **One equation, zero bloat:** No `MLP/FFN`, no `KV` cache, no `conv1d`, no `exp`/`sigmoid`/`SiLU` in the model or optimizer, and no multi-head splits.
-- **Exact `O(1)` persistent memory:** A single continuous, never-resetting state (`130 KiB` at `D=512, L=4`) trained online on raw bytes (`0..255`).
+- **Exact `O(1)` persistent memory:** A single continuous, never-resetting state (`130 KiB` at `D=256, L=4`; `260 KiB` at `D=512, L=4`) trained online on raw bytes (`0..255`).
 - **Full mechanistic expressivity at `0.85M` params:** `100%` `MQAR-24`, `99.9%` `4×`-OOD Selective Copy, `100%` `3×`-OOD `S₅` state tracking, and `96.7%` OOD `Dyck-3` brackets.
 - **Bare-metal Blackwell `sm_120a` runtime:** `128`-chunk bank-conflict-free associative WY scan (`0` atomics, `1.09 MB/s` at `D=512, L=4`, `44.33 MiB` L2-pinned) + pure-CPU `resolvent-talk` (`~8,500 B/s`, `0` GPU).
 
@@ -40,6 +40,45 @@ for (layers, 0..) |*L, l| {
     x = x + matVec(L.W_out, y);                                  // [D]
 }
 const scores = matVec(E, rmsNorm(x));                            // [256] byte logits
+```
+
+### Architectural Layout Map (`D=512, L=4, M=64`)
+
+```mermaid
+flowchart TD
+    IN["Raw Byte Input (0..255)"] --> EMB["Tied Embedding E [256, 512]"]
+    EMB --> L0["Layer 0 — 1D Householder (M=1)\nRMSNorm -> W_in -> h += β(u - h) -> W_out + res\nState h: [512] (2 KiB)"]
+    L0 --> L1["Layer 1 — 2D Householder (M=64)\nRMSNorm -> W_in -> H += β a(u - aᵀH)ᵀ -> qᵀH -> W_out + res\nState H: [64, 512] (128 KiB)"]
+    L1 --> L2["Layer 2 — 1D Householder (M=1)\nRMSNorm -> W_in -> h += β(u - h) -> W_out + res\nState h: [512] (2 KiB)"]
+    L2 --> L3["Layer 3 — 2D Householder (M=64)\nRMSNorm -> W_in -> H += β a(u - aᵀH)ᵀ -> qᵀH -> W_out + res\nState H: [64, 512] (128 KiB)"]
+    L3 --> NORM["Final Zero-γ RMSNorm (0 params)"]
+    NORM --> HEAD["Tied LM Head Eᵀ [512 -> 256]"]
+    HEAD --> OUT["Next-Byte Logits [256]"]
+```
+
+```text
+ResolventTransformerForCausalLM(
+  (embed_tokens): TiedByteEmbedding(256, 512)                              # 131,072 params
+  (layers): ModuleList(
+    (0, 2): 2 x HouseholderResolvent1DLayer(                               # M = 1 (even layers)
+      (norm): ZeroGammaRMSNorm(512, eps=1e-6)                              # 0 params
+      (W_in): Linear(512 -> 1024, bias=False)                              # 524,288 params  [u:512, g_raw:512]
+      (b_g):  Parameter(512)                                               # 512 params      (log-spaced 0.02..2.0)
+      (state): PersistentVector(h=[512], fp32)                             # 2 KiB / layer   (never resets)
+      (W_out): Linear(512 -> 512, bias=False)                              # 262,144 params
+    )
+    (1, 3): 2 x HouseholderResolvent2DLayer(                               # M = 64 (odd layers)
+      (norm): ZeroGammaRMSNorm(512, eps=1e-6)                              # 0 params
+      (W_in): Linear(512 -> 1024, bias=False)                              # 524,288 params  [u:512, a:64, q:64, g:1]
+      (b_g):  Parameter(512)                                               # 512 params      (b_g[0]=1.0)
+      (state): PersistentSlots(H=[64, 512], fp32)                          # 128 KiB / layer (never resets)
+      (W_out): Linear(512 -> 512, bias=False)                              # 262,144 params
+    )
+  )
+  (final_norm): ZeroGammaRMSNorm(512, eps=1e-6)                            # 0 params
+  (lm_head): TiedLinear(512 -> 256, weight=embed_tokens.weight)            # 0 extra params
+)
+# Total Parameters: 3,278,848 (3.28M) | Active Persistent State: 260 KiB | MLP: 0 | conv1d: 0 | Heads: 0
 ```
 
 ---
