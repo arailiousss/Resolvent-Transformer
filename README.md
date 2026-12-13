@@ -127,7 +127,7 @@ All runs read a strictly chronological, unshuffled `60.83 GB` stream (`B = 1`, `
 
 ### Matched `100,000`-Step Ablation (`409.6 MB`, `1962 → 1983`, `D=512, L=4, 3.28M` params)
 
-Isolates each architectural step at identical parameter count: positive-only `1D` **Backward Euler** ($\beta = \frac{g^2}{1+g^2} \in [0, 1)$) → signed `1D` **Householder** ($\beta = \frac{2g^2}{1+g^2} \in [0, 2)$) → **Alternating `M=1 → M=64` Householder**:
+Isolates each architectural step at identical parameter count: positive-only `1D` **Backward Euler** ($\beta = \frac{g^2}{1+g^2} \in [0, 1)$, strictly positive eigenvalues, `Parity OOD = 49.3%`) → signed `1D` **Householder** ($\beta = \frac{2g^2}{1+g^2} \in [0, 2)$, signed reflections, `Parity OOD = 100.0%`) → **Alternating `M=1 → M=64` Householder**:
 
 | Metric (`5k..100k`) | `1D` Backward Euler | `1D` Householder | **`Alt (M=1 → M=64)` Householder** | Gain vs Euler |
 | :--- | :---: | :---: | :---: | :---: |
