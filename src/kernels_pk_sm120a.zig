@@ -19,6 +19,9 @@ inline fn ctaidY() u32 {
 inline fn barSync() void {
     asm volatile ("bar.sync 0;");
 }
+inline fn syncWarp() void {
+    asm volatile ("bar.warp.sync 0xffffffff;");
+}
 inline fn fmaF32(a: f32, b: f32, c: f32) f32 {
     return asm ("fma.rn.f32 %[ret], %[a], %[b], %[c];"
         : [ret] "=f" (-> f32)
@@ -284,12 +287,14 @@ export fn pk_sparse_householder_fwd(
         const delta = beta_f32[t] * (u_td - k_td);
         H_f32[off0] = fmaF32(w0, delta, h0);
         H_f32[off1] = fmaF32(w1, delta, h1);
+        syncWarp();
 
         const qi0: usize = idx_q[k_base + lane];
         const qi1: usize = idx_q[k_base + lane + 32];
         const qw0 = wq_f32[k_base + lane];
         const qw1 = wq_f32[k_base + lane + 32];
         const y_td = warpSumF32(fmaF32(qw0, H_f32[h_base + qi0 * d_usz + d], qw1 * H_f32[h_base + qi1 * d_usz + d]));
+        syncWarp();
         if (lane == 0) {
             out_k_f32[t * d_usz + d] = k_td;
             out_Y_f32[t * d_usz + d] = y_td;
@@ -456,6 +461,7 @@ export fn pk_sparse_reapply_fwd(
         const off1 = h_base + ai1 * d_usz + d;
         H_f32[off0] = fmaF32(wa_f32[k_base + lane], delta, H_f32[off0]);
         H_f32[off1] = fmaF32(wa_f32[k_base + lane + 32], delta, H_f32[off1]);
+        syncWarp();
     }
 }
 

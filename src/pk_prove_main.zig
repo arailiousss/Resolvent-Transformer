@@ -284,6 +284,7 @@ pub fn main(init: std.process.Init) !void {
             cu.checkCu(cu.cuLaunchKernel(pk.sparse_fwd, n_ctas, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_fwd");
         }
 
+        eng.sync();
         const H_fwd = try gpa.alloc(f32, M * D);
         defer gpa.free(H_fwd);
         const Y_gpu = try gpa.alloc(f32, T * D);
