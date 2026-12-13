@@ -1,0 +1,18 @@
+# Build artifacts & Zig cache
+.zig-cache/
+zig-out/
+zig-out-*/
+
+# Training checkpoints, logs, and local backups
+checkpoints/
+backups/
+
+# Local CUDA / vendor symlinks (link your local CUDA toolkit/libs)
+vendor
+vendor/
+
+# Python / editor / OS junk
+__pycache__/
+*.pyc
+.DS_Store
+*.swp

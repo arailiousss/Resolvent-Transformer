@@ -1,0 +1,121 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast });
+
+    // 1. Pure-Zig `nvptx64-cuda` (`-mcpu sm_120a`) -> `ptxas -arch=sm_120a -O3` -> Embedded Blackwell Cubin
+    const emit_ptx = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-obj",
+        "-target",
+        "nvptx64-cuda",
+        "-mcpu",
+        "sm_120a",
+        "-O",
+        "ReleaseFast",
+        "-fno-emit-bin",
+    });
+    emit_ptx.addFileArg(b.path("src/kernels_sm120a.zig"));
+    const ptx_file = emit_ptx.addPrefixedOutputFileArg("-femit-asm=", "resolvent_sm120a.ptx");
+
+    const install_ptx = b.addInstallFile(ptx_file, "resolvent_sm120a.ptx");
+    b.getInstallStep().dependOn(&install_ptx.step);
+
+    const assemble_cubin = b.addSystemCommand(&.{ "vendor/cuda/ptxas", "-arch=sm_120a", "-O3" });
+    assemble_cubin.addFileArg(ptx_file);
+    assemble_cubin.addArg("-o");
+    const cubin_file = assemble_cubin.addOutputFileArg("resolvent_sm120a.cubin");
+
+    const addCudaDeps = struct {
+        fn apply(mod: *std.Build.Module, cubin: std.Build.LazyPath, ptx: std.Build.LazyPath) void {
+            mod.addAnonymousImport("resolvent_sm120a_cubin", .{ .root_source_file = cubin });
+            mod.addAnonymousImport("resolvent_sm120a_ptx", .{ .root_source_file = ptx });
+            mod.addLibraryPath(.{ .cwd_relative = "/usr/lib" });
+            mod.addLibraryPath(.{ .cwd_relative = "vendor/cuda" });
+            mod.addRPath(.{ .cwd_relative = "$ORIGIN/../../vendor/cuda" });
+            mod.linkSystemLibrary("cuda", .{});
+            mod.addObjectFile(.{ .cwd_relative = "vendor/cuda/libcublas.so.13" });
+            mod.addObjectFile(.{ .cwd_relative = "vendor/cuda/libcublasLt.so.13" });
+        }
+    }.apply;
+
+    // 2. `resolvent-prove`: FP64 Finite-Difference Proof + sm_120a BF16 Tensor-Core Parity + PTX FFMA Audit + Overfit Proof
+    const prove_mod = b.createModule(.{
+        .root_source_file = b.path("src/prove_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addCudaDeps(prove_mod, cubin_file, ptx_file);
+
+    const prove_exe = b.addExecutable(.{
+        .name = "resolvent-prove",
+        .root_module = prove_mod,
+    });
+    const install_prove = b.addInstallArtifact(prove_exe, .{});
+    b.getInstallStep().dependOn(&install_prove.step);
+
+    const run_prove = b.addRunArtifact(prove_exe);
+    run_prove.step.dependOn(&install_prove.step);
+    run_prove.addPassthruArgs();
+    const prove_step = b.step("prove", "Run FP64 gradient proofs, sm_120a BF16 Tensor-Core parity, and throughput benchmarks");
+    prove_step.dependOn(&run_prove.step);
+
+    // 2b. `resolvent-occam-prove`: Occam optimizer FP64 parity, per-synapse bound, determinism/resume, timing
+    const occam_prove_mod = b.createModule(.{
+        .root_source_file = b.path("src/occam_prove_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addCudaDeps(occam_prove_mod, cubin_file, ptx_file);
+    const occam_prove_exe = b.addExecutable(.{
+        .name = "resolvent-occam-prove",
+        .root_module = occam_prove_mod,
+    });
+    const install_occam_prove = b.addInstallArtifact(occam_prove_exe, .{});
+    b.getInstallStep().dependOn(&install_occam_prove.step);
+
+    // 3. `resolvent-train`: Exact-Minute 1962->2026 42-Stream Chronological 7-Line Resolvent Trainer
+    const train_mod = b.createModule(.{
+        .root_source_file = b.path("src/train_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addCudaDeps(train_mod, cubin_file, ptx_file);
+
+    const train_exe = b.addExecutable(.{
+        .name = "resolvent-train",
+        .root_module = train_mod,
+    });
+    const install_train = b.addInstallArtifact(train_exe, .{});
+    b.getInstallStep().dependOn(&install_train.step);
+
+    const run_train = b.addRunArtifact(train_exe);
+    run_train.step.dependOn(&install_train.step);
+    run_train.addPassthruArgs();
+    const train_step = b.step("train", "Run Exact-Minute 1962->2026 42-Stream Chronological 7-Line Resolvent Trainer");
+    train_step.dependOn(&run_train.step);
+
+    // 4. `resolvent-talk`: Pure-CPU Zero-GPU 7+1-Line Byte Voice (`E[byte]` <-> `Softmax(scores)`)
+    const talk_mod = b.createModule(.{
+        .root_source_file = b.path("src/talk_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const talk_exe = b.addExecutable(.{
+        .name = "resolvent-talk",
+        .root_module = talk_mod,
+    });
+    const install_talk = b.addInstallArtifact(talk_exe, .{});
+    b.getInstallStep().dependOn(&install_talk.step);
+
+    const run_talk = b.addRunArtifact(talk_exe);
+    run_talk.step.dependOn(&install_talk.step);
+    run_talk.addPassthruArgs();
+    const talk_step = b.step("talk", "Talk directly to a saved .v6ckpt across raw bytes (0 GPU touch)");
+    talk_step.dependOn(&run_talk.step);
+}

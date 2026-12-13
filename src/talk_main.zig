@@ -1,0 +1,394 @@
+//! Pure-Zig `7+1`-Line Byte Voice for Resolvent Transformer (`src/talk_main.zig` -> `zig-out/bin/resolvent-talk`).
+//!
+//! Zero GPU / VRAM touch (`100%` CPU, `< 15 us/byte`), read-only `.v6ckpt` loader.
+//! Executes the exact `7`-line forward pass + `1`-line `Softmax(scores / temp)` byte emission:
+//! ```zig
+//! var x = E[byte];                                       // Line 1
+//! for (layers) |*L| {                                    // Line 2
+//!     const x_n = rmsNorm(x);                            // Line 3
+//!     const u, const g_raw = matVecSplit(L.W_in, x_n);   // Line 4
+//!     const g = g_raw + L.b_g;                           // Line 5a
+//!     L.h = (L.h + g * g * u) / (1.0 + g * g);           // Line 5b (1D Living Resolvent)
+//!     x = x + matVec(L.W_out, L.h);                      // Line 6
+//! }
+//! const scores = matVec(E, rmsNorm(x));                  // Line 7
+//! const next_byte = sampleSoftmax(scores, temp, rng);    // +1 Voice Line
+//! ```
+
+const std = @import("std");
+
+const Timespec = extern struct { tv_sec: isize, tv_nsec: isize };
+extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) c_int;
+extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*std.c.FILE;
+extern "c" fn fread(ptr: [*]u8, size: usize, nmemb: usize, stream: *std.c.FILE) usize;
+extern "c" fn fseek(stream: *std.c.FILE, offset: c_long, whence: c_int) c_int;
+extern "c" fn fclose(stream: *std.c.FILE) c_int;
+extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
+extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+
+inline fn monotonicNowNs() u64 {
+    var ts: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    _ = clock_gettime(1, &ts);
+    return @as(u64, @intCast(ts.tv_sec)) * 1_000_000_000 + @as(u64, @intCast(ts.tv_nsec));
+}
+
+inline fn roundBf16(x: f32) f32 {
+    const bits: u32 = @bitCast(x);
+    const lsb = (bits >> 16) & 1;
+    const rounded = (bits +% (0x7fff + lsb)) & 0xffff_0000;
+    return @bitCast(rounded);
+}
+
+const CkptHeader = extern struct {
+    magic: [8]u8,
+    version: u32,
+    D: u32,
+    L: u32,
+    n_channels: u32,
+    opt_step: u64,
+    n_total: u64,
+};
+
+const LivingEntityCpu = struct {
+    D: usize,
+    L: usize,
+    opt_step: u64,
+    E_in: []f32, // [256, D] exact FP32 embedding lookup (matches GPU Line 1)
+    W_bf16: []f32, // [n_decay] BF16-quantized 2D weights in f32 (matches GPU Tensor Cores)
+    b_g: []f32, // [L, D] exact FP32 gate bias
+    h: []f32, // [L, D] single indivisible living state `L.h`
+
+    // Scratch vectors (`[D]` / `[2D]`):
+    x: []f32,
+    x_n: []f32,
+    ug: []f32,
+    h_q: []f32,
+
+    base_W_in: usize,
+    base_W_out: usize,
+    len_W_in: usize,
+    len_W_out: usize,
+
+    fn loadReadOnly(gpa: std.mem.Allocator, ckpt_path: []const u8, zero_h: bool) !LivingEntityCpu {
+        var pbuf: [512]u8 = undefined;
+        const ps = try std.fmt.bufPrint(&pbuf, "{s}\x00", .{ckpt_path});
+        const pz: [*:0]const u8 = @ptrCast(ps.ptr);
+        const fp = fopen(pz, "rb") orelse return error.CkptOpenFailed;
+        defer _ = fclose(fp);
+
+        var hdr: CkptHeader = undefined;
+        if (fread(@ptrCast(&hdr), 1, @sizeOf(CkptHeader), fp) != @sizeOf(CkptHeader)) return error.CkptReadFailed;
+        if (!std.mem.eql(u8, &hdr.magic, "RTRANCKP") or hdr.version != 1) return error.BadCkptMagic;
+
+        const d: usize = hdr.D;
+        const l: usize = hdr.L;
+        const len_E = 256 * d;
+        const len_W_in = 2 * d * d;
+        const len_W_out = d * d;
+        const base_W_in = len_E;
+        const base_W_out = base_W_in + l * len_W_in;
+        const n_decay = base_W_out + l * len_W_out;
+        const n_total = n_decay + l * d;
+        if (hdr.n_total != n_total) return error.CkptShapeMismatch;
+
+        const raw_w = try gpa.alloc(f32, n_total);
+        defer gpa.free(raw_w);
+        if (fread(@ptrCast(raw_w.ptr), 1, n_total * @sizeOf(f32), fp) != n_total * @sizeOf(f32)) {
+            return error.CkptReadWeightsFailed;
+        }
+
+        // Skip `m_f32 [n_total]` and `v_f32 [n_total]` to land directly on `chan_states_f32 [0 .. L*D]`:
+        const skip_bytes: c_long = @intCast(2 * n_total * @sizeOf(f32));
+        if (fseek(fp, skip_bytes, 1) != 0) return error.CkptSeekStatesFailed;
+
+        const h = try gpa.alloc(f32, l * d);
+        errdefer gpa.free(h);
+        if (fread(@ptrCast(h.ptr), 1, l * d * @sizeOf(f32), fp) != l * d * @sizeOf(f32)) {
+            return error.CkptReadStatesFailed;
+        }
+        if (zero_h) @memset(h, 0.0);
+
+        const E_in = try gpa.alloc(f32, len_E);
+        errdefer gpa.free(E_in);
+        @memcpy(E_in, raw_w[0..len_E]);
+
+        const W_bf16 = try gpa.alloc(f32, n_decay);
+        errdefer gpa.free(W_bf16);
+        for (0..n_decay) |i| W_bf16[i] = roundBf16(raw_w[i]);
+
+        const b_g = try gpa.alloc(f32, l * d);
+        errdefer gpa.free(b_g);
+        @memcpy(b_g, raw_w[n_decay..n_total]);
+
+        return .{
+            .D = d,
+            .L = l,
+            .opt_step = hdr.opt_step,
+            .E_in = E_in,
+            .W_bf16 = W_bf16,
+            .b_g = b_g,
+            .h = h,
+            .x = try gpa.alloc(f32, d),
+            .x_n = try gpa.alloc(f32, d),
+            .ug = try gpa.alloc(f32, 2 * d),
+            .h_q = try gpa.alloc(f32, d),
+            .base_W_in = base_W_in,
+            .base_W_out = base_W_out,
+            .len_W_in = len_W_in,
+            .len_W_out = len_W_out,
+        };
+    }
+
+    fn deinit(self: *LivingEntityCpu, gpa: std.mem.Allocator) void {
+        gpa.free(self.E_in);
+        gpa.free(self.W_bf16);
+        gpa.free(self.b_g);
+        gpa.free(self.h);
+        gpa.free(self.x);
+        gpa.free(self.x_n);
+        gpa.free(self.ug);
+        gpa.free(self.h_q);
+    }
+
+    inline fn rmsNormBf16(src: []const f32, dst: []f32) void {
+        var sq: f32 = 0.0;
+        for (src) |v| sq = @mulAdd(f32, v, v, sq);
+        const inv_d = 1.0 / @as(f32, @floatFromInt(src.len));
+        const rstd = 1.0 / @sqrt(sq * inv_d + 1.0e-6);
+        for (src, dst) |v, *o| o.* = roundBf16(v * rstd);
+    }
+
+    inline fn dotSimd(a: []const f32, b: []const f32) f32 {
+        std.debug.assert(a.len == b.len and (a.len % 8) == 0);
+        var acc0: @Vector(8, f32) = @splat(0.0);
+        var acc1: @Vector(8, f32) = @splat(0.0);
+        var i: usize = 0;
+        while (i + 16 <= a.len) : (i += 16) {
+            const va0: @Vector(8, f32) = a[i..][0..8].*;
+            const vb0: @Vector(8, f32) = b[i..][0..8].*;
+            const va1: @Vector(8, f32) = a[i + 8 ..][0..8].*;
+            const vb1: @Vector(8, f32) = b[i + 8 ..][0..8].*;
+            acc0 = @mulAdd(@Vector(8, f32), va0, vb0, acc0);
+            acc1 = @mulAdd(@Vector(8, f32), va1, vb1, acc1);
+        }
+        while (i < a.len) : (i += 8) {
+            const va: @Vector(8, f32) = a[i..][0..8].*;
+            const vb: @Vector(8, f32) = b[i..][0..8].*;
+            acc0 = @mulAdd(@Vector(8, f32), va, vb, acc0);
+        }
+        return @reduce(.Add, acc0 + acc1);
+    }
+
+    /// The Entire `7`-Line Living Resolvent Mind (`1` incoming byte -> `scores[256]`):
+    fn stepByte(self: *LivingEntityCpu, byte: u8, scores_out: *[256]f32) void {
+        const d = self.D;
+
+        // Line 1: `var x = E[byte];`
+        @memcpy(self.x, self.E_in[@as(usize, byte) * d ..][0..d]);
+
+        // Line 2: `for (layers) |*L|`
+        for (0..self.L) |l| {
+            const W_in = self.W_bf16[self.base_W_in + l * self.len_W_in ..][0..self.len_W_in];
+            const W_out = self.W_bf16[self.base_W_out + l * self.len_W_out ..][0..self.len_W_out];
+            const bg = self.b_g[l * d ..][0..d];
+            const h_l = self.h[l * d ..][0..d];
+
+            // Line 3: `const x_n = rmsNorm(x);`
+            rmsNormBf16(self.x, self.x_n);
+
+            // Line 4: `const u, const g_raw = matVecSplit(L.W_in, x_n);`
+            for (0..2 * d) |r| {
+                self.ug[r] = dotSimd(W_in[r * d ..][0..d], self.x_n);
+            }
+
+            // Line 5: `const g = g_raw + L.b_g; L.h = (L.h + g*g*u) / (1.0 + g*g);`
+            for (0..d) |i| {
+                const u = self.ug[i];
+                const g = self.ug[d + i] + bg[i];
+                const g2 = g * g;
+                const h_new = (h_l[i] + g2 * u) / (1.0 + g2);
+                h_l[i] = h_new;
+                self.h_q[i] = roundBf16(h_new);
+            }
+
+            // Line 6: `x = x + matVec(L.W_out, L.h);`
+            for (0..d) |r| {
+                self.x[r] += dotSimd(W_out[r * d ..][0..d], self.h_q);
+            }
+        }
+
+        // Line 7: `const scores = matVec(E, rmsNorm(x));`
+        rmsNormBf16(self.x, self.x_n);
+        for (0..256) |v| {
+            scores_out[v] = dotSimd(self.W_bf16[v * d ..][0..d], self.x_n);
+        }
+    }
+};
+
+/// The `+1` Voice Line: sample `1` byte (`0..255`) from `Softmax(scores / temp)` (`temp <= 0` => greedy `argmax`).
+fn sampleSoftmaxByte(scores: *const [256]f32, temp: f32, top_p: f32, rng: std.Random) u8 {
+    if (temp <= 1.0e-5) {
+        var best_idx: u8 = 0;
+        var best_val: f32 = scores[0];
+        for (1..256) |i| {
+            if (scores[i] > best_val) {
+                best_val = scores[i];
+                best_idx = @intCast(i);
+            }
+        }
+        return best_idx;
+    }
+
+    const inv_t: f64 = 1.0 / @as(f64, temp);
+    var m: f64 = @as(f64, scores[0]) * inv_t;
+    for (1..256) |i| m = @max(m, @as(f64, scores[i]) * inv_t);
+
+    var probs: [256]f64 = undefined;
+    var sum: f64 = 0.0;
+    for (0..256) |i| {
+        const p = @exp(@as(f64, scores[i]) * inv_t - m);
+        probs[i] = p;
+        sum += p;
+    }
+    const inv_sum = 1.0 / sum;
+    for (&probs) |*p| p.* *= inv_sum;
+
+    // Optional nucleus (`top_p < 1.0`) cutoff; when `top_p == 1.0` (default), pure unmodified Softmax!
+    if (top_p > 0.0 and top_p < 0.9999) {
+        var order: [256]u8 = undefined;
+        for (0..256) |i| order[i] = @intCast(i);
+        std.mem.sort(u8, &order, probs, struct {
+            fn gt(pr: [256]f64, a: u8, b: u8) bool {
+                return pr[a] > pr[b];
+            }
+        }.gt);
+        var cum: f64 = 0.0;
+        var keep_sum: f64 = 0.0;
+        var cut = false;
+        for (order) |idx| {
+            if (cut) {
+                probs[idx] = 0.0;
+            } else {
+                cum += probs[idx];
+                keep_sum += probs[idx];
+                if (cum >= @as(f64, top_p)) cut = true;
+            }
+        }
+        if (keep_sum > 0.0) {
+            for (&probs) |*p| p.* /= keep_sum;
+        }
+    }
+
+    const r = rng.float(f64);
+    var cdf: f64 = 0.0;
+    for (0..256) |i| {
+        cdf += probs[i];
+        if (r <= cdf) return @intCast(i);
+    }
+    return 255;
+}
+
+fn writeStdout(bytes: []const u8) void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = write(1, bytes[off..].ptr, bytes.len - off);
+        if (n <= 0) break;
+        off += @intCast(n);
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    var gpa_impl: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa_impl.deinit();
+    const gpa = gpa_impl.allocator();
+
+    var ckpt_path: []const u8 = "checkpoints/v6_d256_l4_1state_chronicle/latest.v6ckpt";
+    var prompt_opt: ?[]const u8 = null;
+    var gen_bytes: usize = 320;
+    var temp: f32 = 0.75;
+    var top_p: f32 = 1.0;
+    var seed: u64 = 0x2026_1211;
+    var zero_h = false;
+
+    var args_it = try init.minimal.args.iterateAllocator(gpa);
+    defer args_it.deinit();
+    _ = args_it.next();
+    while (args_it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--ckpt")) {
+            ckpt_path = args_it.next() orelse return error.MissingArg;
+        } else if (std.mem.eql(u8, arg, "--prompt")) {
+            prompt_opt = args_it.next() orelse return error.MissingArg;
+        } else if (std.mem.eql(u8, arg, "--bytes")) {
+            gen_bytes = try std.fmt.parseInt(usize, args_it.next() orelse return error.MissingArg, 10);
+        } else if (std.mem.eql(u8, arg, "--temp")) {
+            temp = try std.fmt.parseFloat(f32, args_it.next() orelse return error.MissingArg);
+        } else if (std.mem.eql(u8, arg, "--top-p")) {
+            top_p = try std.fmt.parseFloat(f32, args_it.next() orelse return error.MissingArg);
+        } else if (std.mem.eql(u8, arg, "--seed")) {
+            seed = try std.fmt.parseInt(u64, args_it.next() orelse return error.MissingArg, 0);
+        } else if (std.mem.eql(u8, arg, "--zero-h")) {
+            zero_h = true;
+        } else {
+            std.debug.print("Unknown arg: {s}\n", .{arg});
+            return error.UnknownArg;
+        }
+    }
+
+    var entity = try LivingEntityCpu.loadReadOnly(gpa, ckpt_path, zero_h);
+    defer entity.deinit(gpa);
+
+    var h_l2: f64 = 0.0;
+    for (entity.h) |hv| h_l2 += @as(f64, hv) * @as(f64, hv);
+    h_l2 = @sqrt(h_l2);
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    var scores: [256]f32 = undefined;
+
+    if (prompt_opt) |prompt| {
+        std.debug.print(
+            "[RESOLVENT VOICE] Loaded {s} (read-only, 0 GPU) | D={d} L={d} ({d} neurons) | step={d} | ||L.h||={d:.3} | temp={d:.2}\n",
+            .{ ckpt_path, entity.D, entity.L, entity.D * entity.L, entity.opt_step, h_l2, temp },
+        );
+        const t0 = monotonicNowNs();
+        const feed = if (prompt.len > 0) prompt else "\n";
+        if (prompt.len > 0) writeStdout(prompt);
+        for (feed) |b| entity.stepByte(b, &scores);
+
+        for (0..gen_bytes) |_| {
+            const out_b = sampleSoftmaxByte(&scores, temp, top_p, rng);
+            const one = [1]u8{out_b};
+            writeStdout(&one);
+            entity.stepByte(out_b, &scores);
+        }
+        writeStdout("\n");
+        const dt_s = @max(1.0e-9, @as(f64, @floatFromInt(monotonicNowNs() - t0)) * 1.0e-9);
+        const cps = @as(f64, @floatFromInt(feed.len + gen_bytes)) / dt_s;
+        std.debug.print("[VOICE STATS] {d} bytes in {d:.2} ms ({d:.0} bytes/sec on CPU)\n", .{ feed.len + gen_bytes, dt_s * 1000.0, cps });
+        return;
+    }
+
+    // Interactive live byte-wire REPL (`stdin -> E[byte]`, `Softmax(scores) -> stdout`, continuous `L.h`!):
+    std.debug.print(
+        "[RESOLVENT INTERACTIVE VOICE] {s} (read-only, 0 GPU) | D={d} L={d} ({d} neurons) | ||L.h||={d:.3} | temp={d:.2}\n" ++
+            "Type anything + Enter (Ctrl-D to exit). Continuous L.h persists across every turn.\n\n",
+        .{ ckpt_path, entity.D, entity.L, entity.D * entity.L, h_l2, temp },
+    );
+    var in_buf: [4096]u8 = undefined;
+    while (true) {
+        writeStdout("\nyou> ");
+        const n_read = read(0, &in_buf, in_buf.len);
+        if (n_read <= 0) break;
+        const slice = in_buf[0..@intCast(n_read)];
+        for (slice) |b| entity.stepByte(b, &scores);
+
+        writeStdout("entity> ");
+        for (0..gen_bytes) |_| {
+            const out_b = sampleSoftmaxByte(&scores, temp, top_p, rng);
+            const one = [1]u8{out_b};
+            writeStdout(&one);
+            entity.stepByte(out_b, &scores);
+        }
+        writeStdout("\n");
+    }
+}
