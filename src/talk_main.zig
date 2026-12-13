@@ -52,17 +52,24 @@ const CkptHeader = extern struct {
 const LivingEntityCpu = struct {
     D: usize,
     L: usize,
+    M: usize, // 1 for 1D Householder (v1), alt_m (e.g. 64) for Alt(M=1 -> M=alt_m) (v2)
+    P: usize, // rows of W_in per layer
+    is_alt_m: bool,
     opt_step: u64,
     E_in: []f32, // [256, D] exact FP32 embedding lookup (matches GPU Line 1)
     W_bf16: []f32, // [n_decay] BF16-quantized 2D weights in f32 (matches GPU Tensor Cores)
     b_g: []f32, // [L, D] exact FP32 gate bias
-    h: []f32, // [L, D] single indivisible living state `L.h`
+    h: []f32, // [L, M, D] living state (v1: [L, D]; v2: even layers use row 0, odd layers use [M, D])
 
-    // Scratch vectors (`[D]` / `[2D]`):
+    // Scratch vectors (`[D]` / `[P]` / `[M]`):
     x: []f32,
     x_n: []f32,
     ug: []f32,
     h_q: []f32,
+    a_buf: []f32,
+    q_buf: []f32,
+    k_buf: []f32,
+    y_buf: []f32,
 
     base_W_in: usize,
     base_W_out: usize,
@@ -78,12 +85,15 @@ const LivingEntityCpu = struct {
 
         var hdr: CkptHeader = undefined;
         if (fread(@ptrCast(&hdr), 1, @sizeOf(CkptHeader), fp) != @sizeOf(CkptHeader)) return error.CkptReadFailed;
-        if (!std.mem.eql(u8, &hdr.magic, "RTRANCKP") or hdr.version != 1) return error.BadCkptMagic;
+        if (!std.mem.eql(u8, &hdr.magic, "RTRANCKP") or (hdr.version != 1 and hdr.version != 2)) return error.BadCkptMagic;
 
         const d: usize = hdr.D;
         const l: usize = hdr.L;
+        const is_alt_m = (hdr.version == 2);
+        const m: usize = if (is_alt_m) @as(usize, hdr.n_channels) else 1;
+        const p: usize = if (is_alt_m) @max(2 * d, ((d + 2 * m + 8 + d - 1) / d) * d) else 2 * d;
         const len_E = 256 * d;
-        const len_W_in = 2 * d * d;
+        const len_W_in = p * d;
         const len_W_out = d * d;
         const base_W_in = len_E;
         const base_W_out = base_W_in + l * len_W_in;
@@ -97,13 +107,14 @@ const LivingEntityCpu = struct {
             return error.CkptReadWeightsFailed;
         }
 
-        // Seek from EOF to `chan_states_f32 [0 .. L*D]` (handles both dense-v AdamW and compact-v Occam checkpoints):
-        const tail_bytes: c_long = -@as(c_long, @intCast(l * d * @sizeOf(f32)));
+        // Seek from EOF to live state `[L, M, D]` (handles both AdamW and Resolvent Adam checkpoints):
+        const state_elems = l * m * d;
+        const tail_bytes: c_long = -@as(c_long, @intCast(state_elems * @sizeOf(f32)));
         if (fseek(fp, tail_bytes, 2) != 0) return error.CkptSeekStatesFailed;
 
-        const h = try gpa.alloc(f32, l * d);
+        const h = try gpa.alloc(f32, state_elems);
         errdefer gpa.free(h);
-        if (fread(@ptrCast(h.ptr), 1, l * d * @sizeOf(f32), fp) != l * d * @sizeOf(f32)) {
+        if (fread(@ptrCast(h.ptr), 1, state_elems * @sizeOf(f32), fp) != state_elems * @sizeOf(f32)) {
             return error.CkptReadStatesFailed;
         }
         if (zero_h) @memset(h, 0.0);
@@ -123,6 +134,9 @@ const LivingEntityCpu = struct {
         return .{
             .D = d,
             .L = l,
+            .M = m,
+            .P = p,
+            .is_alt_m = is_alt_m,
             .opt_step = hdr.opt_step,
             .E_in = E_in,
             .W_bf16 = W_bf16,
@@ -130,8 +144,12 @@ const LivingEntityCpu = struct {
             .h = h,
             .x = try gpa.alloc(f32, d),
             .x_n = try gpa.alloc(f32, d),
-            .ug = try gpa.alloc(f32, 2 * d),
+            .ug = try gpa.alloc(f32, p),
             .h_q = try gpa.alloc(f32, d),
+            .a_buf = try gpa.alloc(f32, m),
+            .q_buf = try gpa.alloc(f32, m),
+            .k_buf = try gpa.alloc(f32, d),
+            .y_buf = try gpa.alloc(f32, d),
             .base_W_in = base_W_in,
             .base_W_out = base_W_out,
             .len_W_in = len_W_in,
@@ -148,6 +166,10 @@ const LivingEntityCpu = struct {
         gpa.free(self.x_n);
         gpa.free(self.ug);
         gpa.free(self.h_q);
+        gpa.free(self.a_buf);
+        gpa.free(self.q_buf);
+        gpa.free(self.k_buf);
+        gpa.free(self.y_buf);
     }
 
     inline fn rmsNormBf16(src: []const f32, dst: []f32) void {
@@ -191,24 +213,78 @@ const LivingEntityCpu = struct {
             const W_in = self.W_bf16[self.base_W_in + l * self.len_W_in ..][0..self.len_W_in];
             const W_out = self.W_bf16[self.base_W_out + l * self.len_W_out ..][0..self.len_W_out];
             const bg = self.b_g[l * d ..][0..d];
-            const h_l = self.h[l * d ..][0..d];
 
             // Line 3: `const x_n = rmsNorm(x);`
             rmsNormBf16(self.x, self.x_n);
 
-            // Line 4: `const u, const g_raw = matVecSplit(L.W_in, x_n);`
-            for (0..2 * d) |r| {
-                self.ug[r] = dotSimd(W_in[r * d ..][0..d], self.x_n);
-            }
-
-            // Line 5: `const g = g_raw + L.b_g; L.h = ((1 - g*g)*L.h + 2*g*g*u) / (1 + g*g);`
-            for (0..d) |i| {
-                const u = self.ug[i];
-                const g = self.ug[d + i] + bg[i];
+            if (!self.is_alt_m or (l & 1) == 0) {
+                const h_l = self.h[l * self.M * d ..][0..d];
+                // Line 4: `const u, const g_raw = matVecSplit(L.W_in, x_n);`
+                for (0..2 * d) |r| {
+                    self.ug[r] = dotSimd(W_in[r * d ..][0..d], self.x_n);
+                }
+                // Line 5: `const g = g_raw + L.b_g; L.h = ((1 - g*g)*L.h + 2*g*g*u) / (1 + g*g);`
+                for (0..d) |i| {
+                    const u = self.ug[i];
+                    const g = self.ug[d + i] + bg[i];
+                    const g2 = g * g;
+                    const h_new = ((1.0 - g2) * h_l[i] + 2.0 * g2 * u) / (1.0 + g2);
+                    h_l[i] = h_new;
+                    self.h_q[i] = roundBf16(h_new);
+                }
+            } else {
+                const m = self.M;
+                const H_l = self.h[l * m * d ..][0 .. m * d];
+                const rows_active = d + 2 * m + 1;
+                for (0..rows_active) |r| {
+                    self.ug[r] = dotSimd(W_in[r * d ..][0..d], self.x_n);
+                }
+                var a_sq: f32 = 0.0;
+                var q_sq: f32 = 0.0;
+                for (0..m) |mi| {
+                    const av = self.ug[d + mi];
+                    const qv = self.ug[d + m + mi];
+                    a_sq = @mulAdd(f32, av, av, a_sq);
+                    q_sq = @mulAdd(f32, qv, qv, q_sq);
+                }
+                const a_rstd = 1.0 / @sqrt(a_sq + 1.0e-6);
+                const q_rstd = 1.0 / @sqrt(q_sq + 1.0e-6);
+                for (0..m) |mi| {
+                    self.a_buf[mi] = self.ug[d + mi] * a_rstd;
+                    self.q_buf[mi] = self.ug[d + m + mi] * q_rstd;
+                }
+                const g = self.ug[d + 2 * m] + bg[0];
                 const g2 = g * g;
-                const h_new = ((1.0 - g2) * h_l[i] + 2.0 * g2 * u) / (1.0 + g2);
-                h_l[i] = h_new;
-                self.h_q[i] = roundBf16(h_new);
+                const beta = (2.0 * g2) / (1.0 + g2);
+
+                @memset(self.k_buf, 0.0);
+                for (0..m) |mi| {
+                    const am: @Vector(8, f32) = @splat(self.a_buf[mi]);
+                    const row = H_l[mi * d ..][0..d];
+                    var j: usize = 0;
+                    while (j < d) : (j += 8) {
+                        const kv: @Vector(8, f32) = self.k_buf[j..][0..8].*;
+                        const hv: @Vector(8, f32) = row[j..][0..8].*;
+                        self.k_buf[j..][0..8].* = @mulAdd(@Vector(8, f32), am, hv, kv);
+                    }
+                }
+                @memset(self.y_buf, 0.0);
+                for (0..m) |mi| {
+                    const ba: @Vector(8, f32) = @splat(beta * self.a_buf[mi]);
+                    const qm: @Vector(8, f32) = @splat(self.q_buf[mi]);
+                    const row = H_l[mi * d ..][0..d];
+                    var j: usize = 0;
+                    while (j < d) : (j += 8) {
+                        const uv: @Vector(8, f32) = self.ug[j..][0..8].*;
+                        const kv: @Vector(8, f32) = self.k_buf[j..][0..8].*;
+                        const hv: @Vector(8, f32) = row[j..][0..8].*;
+                        const h_new = @mulAdd(@Vector(8, f32), ba, uv - kv, hv);
+                        row[j..][0..8].* = h_new;
+                        const yv: @Vector(8, f32) = self.y_buf[j..][0..8].*;
+                        self.y_buf[j..][0..8].* = @mulAdd(@Vector(8, f32), qm, h_new, yv);
+                    }
+                }
+                for (0..d) |i| self.h_q[i] = roundBf16(self.y_buf[i]);
             }
 
             // Line 6: `x = x + matVec(L.W_out, L.h);`
@@ -347,8 +423,8 @@ pub fn main(init: std.process.Init) !void {
 
     if (prompt_opt) |prompt| {
         std.debug.print(
-            "[RESOLVENT VOICE] Loaded {s} (read-only, 0 GPU) | D={d} L={d} ({d} neurons) | step={d} | ||L.h||={d:.3} | temp={d:.2}\n",
-            .{ ckpt_path, entity.D, entity.L, entity.D * entity.L, entity.opt_step, h_l2, temp },
+            "[RESOLVENT VOICE] Loaded {s} (read-only, 0 GPU) | {s} D={d} L={d} M={d} | step={d} | ||H||={d:.3} | temp={d:.2}\n",
+            .{ ckpt_path, if (entity.is_alt_m) "Alt(M=1->M)" else "1D", entity.D, entity.L, entity.M, entity.opt_step, h_l2, temp },
         );
         const t0 = monotonicNowNs();
         const feed = if (prompt.len > 0) prompt else "\n";
@@ -370,9 +446,9 @@ pub fn main(init: std.process.Init) !void {
 
     // Interactive live byte-wire REPL (`stdin -> E[byte]`, `Softmax(scores) -> stdout`, continuous `L.h`!):
     std.debug.print(
-        "[RESOLVENT INTERACTIVE VOICE] {s} (read-only, 0 GPU) | D={d} L={d} ({d} neurons) | ||L.h||={d:.3} | temp={d:.2}\n" ++
-            "Type anything + Enter (Ctrl-D to exit). Continuous L.h persists across every turn.\n\n",
-        .{ ckpt_path, entity.D, entity.L, entity.D * entity.L, h_l2, temp },
+        "[RESOLVENT INTERACTIVE VOICE] {s} (read-only, 0 GPU) | {s} D={d} L={d} M={d} | ||H||={d:.3} | temp={d:.2}\n" ++
+            "Type anything + Enter (Ctrl-D to exit). Continuous state persists across every turn.\n\n",
+        .{ ckpt_path, if (entity.is_alt_m) "Alt(M=1->M)" else "1D", entity.D, entity.L, entity.M, h_l2, temp },
     );
     var in_buf: [4096]u8 = undefined;
     while (true) {

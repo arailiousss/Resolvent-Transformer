@@ -999,7 +999,7 @@ fn saveFullCheckpointAtomic(
     gpa: std.mem.Allocator,
     ckpt_dir: []const u8,
     eng: *const mg.GpuEngineV6,
-    model: *const mg.GpuModelV6,
+    model: anytype,
     clock: *const ExactMinuteClock,
 ) !void {
     try ensureDirExists(ckpt_dir);
@@ -1201,24 +1201,77 @@ pub fn main(init: std.process.Init) !void {
 
     if (alt_m > 0) {
         const m_lay = mslot.MslotLayout.compute(D, L, alt_m);
-        const perm_m = m_lay.n_total * 20 + @as(usize, L) * @as(usize, alt_m) * @as(usize, D) * 8 + 64 * 1024 * 1024;
+        const bytes_per_param_m: usize = if (opt_kind == .resolvent_adam) 14 else 18;
+        const perm_m = m_lay.n_total * bytes_per_param_m + m_lay.resolventAdamState().n_floats * 4 + @as(usize, L) * @as(usize, alt_m) * @as(usize, D) * 8 + 64 * 1024 * 1024;
         const work_m: usize = 1536 * 1024 * 1024;
         var eng_m = mg.GpuEngineV6.init(perm_m, work_m);
         defer eng_m.deinit();
-        var mod_m = try mslot.MslotModel.init(&eng_m, gpa, D, L, alt_m, seed);
-        try ensureDirExists(ckpt_dir);
-        std.debug.print(
-            "[RESOLVENT ALT-M BORN] {s} | Alt(M=1 -> M={d}) D={d}, L={d} | Params={d} ({d:.2}M) | Batch={d} B | LR={e:.2} WD={d:.3}\n",
-            .{ eng_m.gpuNameSlice(), alt_m, D, L, m_lay.n_total, @as(f64, @floatFromInt(m_lay.n_total)) / 1.0e6, batch_bytes, lr, wd },
-        );
+        var mod_m = try mslot.MslotModel.initWithOpt(&eng_m, gpa, D, L, alt_m, seed, opt_kind);
+        const perm_mib_m = @as(f64, @floatFromInt(eng_m.perm_arena.offset)) / (1024.0 * 1024.0);
+        const pinned_mib_m = @as(f64, @floatFromInt(eng_m.pinPersistentInL2())) / (1024.0 * 1024.0);
+
+        if (!eval_only) try ensureDirExists(ckpt_dir);
+        try checkOrWriteOptimizerTag(ckpt_dir, opt_kind, resume_ckpt, eval_only);
+        std.debug.print("[OPTIMIZER] {s} | lr={e:.3} wd={d:.3} warmup={d} grad_clip={d:.2}\n", .{ @tagName(opt_kind), lr, wd, warmup_steps, grad_clip });
+
+        if (resume_ckpt) {
+            var ckpt_p: [512]u8 = undefined;
+            const ckpt_s = try std.fmt.bufPrint(&ckpt_p, "{s}/latest.v6ckpt\x00", .{ckpt_dir});
+            const ckpt_z: [*:0]const u8 = @ptrCast(ckpt_s.ptr);
+            try mod_m.loadCheckpoint(gpa, ckpt_z, &eng_m);
+            try clock.loadCursor(D, L, ckpt_dir);
+            var u_rbuf: [16]u8 = undefined;
+            const u_rstr = if (clock.has_u_cur) formatUnixMinuteUtc(clock.u_cur, &u_rbuf) else "birth";
+            std.debug.print(
+                "[RESUME ALT-M] Alt(M=1 -> M={d}) D={d} L={d} ({d:.2}M params) | step={d} | UTC={s} (u={d}) | code={d:.2} MB, ml={d:.2} MB\n",
+                .{
+                    alt_m,
+                    D,
+                    L,
+                    @as(f64, @floatFromInt(m_lay.n_total)) / 1.0e6,
+                    clock.step,
+                    u_rstr,
+                    if (clock.has_u_cur) clock.u_cur else @as(i64, -1),
+                    @as(f64, @floatFromInt(clock.tot_code_bytes)) / 1.0e6,
+                    @as(f64, @floatFromInt(clock.tot_ml_bytes)) / 1.0e6,
+                },
+            );
+        } else {
+            std.debug.print(
+                "[RESOLVENT ALT-M BORN] {s} | Alt(M=1 -> M={d}) D={d}, L={d} | Params={d} ({d:.2}M) | Batch={d} B | LR={e:.2} WD={d:.3}\n" ++
+                    "[SILICON] Persistent={d:.2} MiB (L2 Pinned={d:.2} MiB / {d} MiB) | Chronicle={d} streams ({d:.3} GB read-only mmap)\n",
+                .{
+                    eng_m.gpuNameSlice(),
+                    alt_m,
+                    D,
+                    L,
+                    m_lay.n_total,
+                    @as(f64, @floatFromInt(m_lay.n_total)) / 1.0e6,
+                    batch_bytes,
+                    lr,
+                    wd,
+                    perm_mib_m,
+                    pinned_mib_m,
+                    eng_m.l2_total_bytes / (1024 * 1024),
+                    clock.streams.len,
+                    @as(f64, @floatFromInt(clock.total_corpus_code_bytes + clock.total_corpus_ml_bytes)) / 1.0e9,
+                },
+            );
+        }
+
         const C_EVAL_M: u32 = 256;
         var ood_m = try RecedingHorizonOodRuler.initFromClock(gpa, &clock, C_EVAL_M, ood_chunks_per_probe, ood_sub_stride);
         defer ood_m.deinit(gpa);
         var ev_m = evaluateFivePillarsZeroLeakageGpu(&eng_m, &mod_m, eval_mm.slice(), C_EVAL_M, eval_bytes_per_split);
         var fev_m = ood_m.evaluateZeroLeakageGpu(&eng_m, &mod_m, &clock, C_EVAL_M);
-        std.debug.print("[EVAL step=0] Core4={d:.4} BPB | mm={d:.4} zig={d:.4} sqlite={d:.4} classics={d:.4} rust={d:.4} ({d:.1} ms)\n", .{ ev_m.core4_bpb, ev_m.pillars_bpb[0], ev_m.pillars_bpb[2], ev_m.pillars_bpb[3], ev_m.pillars_bpb[1], ev_m.pillars_bpb[4], ev_m.eval_ms });
-        printRecedingHorizonOodSummary(0, &clock, fev_m);
-        appendEvalJsonlLog(ckpt_dir, &clock, "birth", ev_m, fev_m);
+        std.debug.print("[EVAL step={d}] Core4={d:.4} BPB | mm={d:.4} zig={d:.4} sqlite={d:.4} classics={d:.4} rust={d:.4} ({d:.1} ms)\n", .{ clock.step, ev_m.core4_bpb, ev_m.pillars_bpb[0], ev_m.pillars_bpb[2], ev_m.pillars_bpb[3], ev_m.pillars_bpb[1], ev_m.pillars_bpb[4], ev_m.eval_ms });
+        printRecedingHorizonOodSummary(clock.step, &clock, fev_m);
+        if (!eval_only) {
+            var u_ibuf: [16]u8 = undefined;
+            const u_istr = if (clock.has_u_cur) formatUnixMinuteUtc(clock.u_cur, &u_ibuf) else "birth";
+            appendEvalJsonlLog(ckpt_dir, &clock, u_istr, ev_m, fev_m);
+        }
+        if (eval_only) return;
 
         const seq_m = try gpa.alloc(i16, MAX_LAUNCH_TOKENS);
         defer gpa.free(seq_m);
@@ -1271,7 +1324,8 @@ pub fn main(init: std.process.Init) !void {
             const ns_m = clock.step + 1;
             const nlog = (log_every > 0 and (ns_m % log_every) == 0) or ns_m == 1 or eof_m;
             const wf: f32 = if (warmup_steps == 0) 1.0 else @min(@as(f32, 1.0), @as(f32, @floatFromInt(mod_m.opt_step + 1)) / @as(f32, @floatFromInt(warmup_steps)));
-            const tel_m = mod_m.stepTrainSinglePipeAsyncGpu(&eng_m, seq_m[0..sv], tgt_m[0..sv], lr * wf, 0.9, 0.999, 1.0e-8, wd, grad_clip, nlog);
+            const lr_cur_m = lr * wf;
+            const tel_m = mod_m.stepTrainSinglePipeAsyncGpu(&eng_m, seq_m[0..sv], tgt_m[0..sv], lr_cur_m, 0.9, 0.999, 1.0e-8, wd, grad_clip, nlog);
             clock.step = ns_m;
             win_b_m += sv;
             if (nlog) {
@@ -1283,23 +1337,46 @@ pub fn main(init: std.process.Init) !void {
                 t_seg_m = mg.monotonicNowNs();
                 var ub: [16]u8 = undefined;
                 const us = if (clock.has_u_cur) formatUnixMinuteUtc(clock.u_cur, &ub) else "birth";
-                std.debug.print("[step={d}] UTC={s} | ingested={d:.2} MB | train_bpb={d:.4} (ema={d:.4}) | gnorm={d:.3} | {d:.1} KB/s\n", .{ clock.step, us, @as(f64, @floatFromInt(clock.tot_code_bytes + clock.tot_ml_bytes)) / 1.0e6, tel_m.step_bpb, tel_m.ema_bpb, tel_m.grad_norm, kbs });
+                const tot_mb_m = @as(f64, @floatFromInt(clock.tot_code_bytes + clock.tot_ml_bytes)) / 1.0e6;
+                std.debug.print("[step={d}] UTC={s} | ingested={d:.2} MB | train_bpb={d:.4} (ema={d:.4}) | gnorm={d:.3} | lr={e:.2} | lanes={d} ({d} B) | {d:.1} KB/s\n", .{ clock.step, us, tot_mb_m, tel_m.step_bpb, tel_m.ema_bpb, tel_m.grad_norm, lr_cur_m, lbr, sv, kbs });
+                var jbuf: [512]u8 = undefined;
+                if (std.fmt.bufPrint(
+                    &jbuf,
+                    "{{\"step\":{d},\"utc\":\"{s}\",\"tot_mb\":{d:.3},\"train_bpb\":{d:.4},\"ema_bpb\":{d:.4},\"gnorm\":{d:.4},\"kbs\":{d:.1},\"bytes\":{d}}}\n",
+                    .{ clock.step, us, tot_mb_m, tel_m.step_bpb, tel_m.ema_bpb, tel_m.grad_norm, kbs, sv },
+                )) |jline| {
+                    appendJsonlFile(ckpt_dir, "chronicle_log.jsonl", jline);
+                } else |_| {}
             }
-            if (eval_every > 0 and (clock.step % eval_every) == 0) {
+            const do_eval_m = (eval_every > 0 and (clock.step % eval_every) == 0);
+            const do_save_m = (save_every > 0 and (clock.step % save_every) == 0);
+            if (do_eval_m or do_save_m) {
                 eng_m.sync();
                 win_ns_m += (mg.monotonicNowNs() - t_seg_m);
-                ev_m = evaluateFivePillarsZeroLeakageGpu(&eng_m, &mod_m, eval_mm.slice(), C_EVAL_M, eval_bytes_per_split);
-                fev_m = ood_m.evaluateZeroLeakageGpu(&eng_m, &mod_m, &clock, C_EVAL_M);
-                std.debug.print("[EVAL step={d}] Core4={d:.4} BPB | mm={d:.4} zig={d:.4} sqlite={d:.4} classics={d:.4} rust={d:.4} ({d:.1} ms)\n", .{ clock.step, ev_m.core4_bpb, ev_m.pillars_bpb[0], ev_m.pillars_bpb[2], ev_m.pillars_bpb[3], ev_m.pillars_bpb[1], ev_m.pillars_bpb[4], ev_m.eval_ms });
-                printRecedingHorizonOodSummary(clock.step, &clock, fev_m);
-                var ub: [16]u8 = undefined;
-                const us = if (clock.has_u_cur) formatUnixMinuteUtc(clock.u_cur, &ub) else "birth";
-                appendEvalJsonlLog(ckpt_dir, &clock, us, ev_m, fev_m);
+                if (do_eval_m) {
+                    ev_m = evaluateFivePillarsZeroLeakageGpu(&eng_m, &mod_m, eval_mm.slice(), C_EVAL_M, eval_bytes_per_split);
+                    fev_m = ood_m.evaluateZeroLeakageGpu(&eng_m, &mod_m, &clock, C_EVAL_M);
+                    std.debug.print("[EVAL step={d}] Core4={d:.4} BPB | mm={d:.4} zig={d:.4} sqlite={d:.4} classics={d:.4} rust={d:.4} ({d:.1} ms)\n", .{ clock.step, ev_m.core4_bpb, ev_m.pillars_bpb[0], ev_m.pillars_bpb[2], ev_m.pillars_bpb[3], ev_m.pillars_bpb[1], ev_m.pillars_bpb[4], ev_m.eval_ms });
+                    printRecedingHorizonOodSummary(clock.step, &clock, fev_m);
+                    var ub: [16]u8 = undefined;
+                    const us = if (clock.has_u_cur) formatUnixMinuteUtc(clock.u_cur, &ub) else "birth";
+                    appendEvalJsonlLog(ckpt_dir, &clock, us, ev_m, fev_m);
+                }
+                if (do_save_m) {
+                    try saveFullCheckpointAtomic(gpa, ckpt_dir, &eng_m, &mod_m, &clock);
+                }
                 eng_m.sync();
                 t_seg_m = mg.monotonicNowNs();
             }
             if (eof_m) break;
         }
+        try saveFullCheckpointAtomic(gpa, ckpt_dir, &eng_m, &mod_m, &clock);
+        var u_fbuf: [16]u8 = undefined;
+        const u_fstr = if (clock.has_u_cur) formatUnixMinuteUtc(clock.u_cur, &u_fbuf) else "birth";
+        std.debug.print(
+            "[SAVED ATOMIC CHECKPOINT] {s}/latest.v6ckpt at step={d} | UTC={s} | ingested={d:.2} MB\n",
+            .{ ckpt_dir, clock.step, u_fstr, @as(f64, @floatFromInt(clock.tot_code_bytes + clock.tot_ml_bytes)) / 1.0e6 },
+        );
         return;
     }
 

@@ -9,6 +9,14 @@ const std = @import("std");
 const mg = @import("model_gpu.zig");
 const cu = mg.cu;
 
+extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*std.c.FILE;
+extern "c" fn fwrite(ptr: [*]const u8, size: usize, nmemb: usize, stream: *std.c.FILE) usize;
+extern "c" fn fread(ptr: [*]u8, size: usize, nmemb: usize, stream: *std.c.FILE) usize;
+extern "c" fn fflush(stream: *std.c.FILE) c_int;
+extern "c" fn fclose(stream: *std.c.FILE) c_int;
+extern "c" fn fileno(stream: *std.c.FILE) c_int;
+extern "c" fn fsync(fd: c_int) c_int;
+
 pub const mslot_cubin = @embedFile("mslot_sm120a_cubin");
 const C_CHUNK: u32 = 32;
 
@@ -53,7 +61,7 @@ pub const MslotLayout = struct {
     pub fn compute(D: u32, L: u32, M: u32) MslotLayout {
         const d: usize = D;
         const l: usize = L;
-        const P: u32 = @max(2 * D, D + 2 * M + 8);
+        const P: u32 = @max(2 * D, ((D + 2 * M + 8 + D - 1) / D) * D);
         const len_E = 256 * d;
         const len_W_in = @as(usize, P) * d;
         const len_W_out = d * d;
@@ -93,11 +101,29 @@ pub const MslotLayout = struct {
     pub inline fn offBG(self: MslotLayout, layer: usize) usize {
         return self.n_decay + layer * self.len_b_g;
     }
+
+    pub fn resolventAdamState(self: MslotLayout) mg.ParamLayout.ResolventAdamState {
+        const d: usize = self.D;
+        const l: usize = self.L;
+        const n_rows = 256 + l * (@as(usize, self.P) + d);
+        std.debug.assert(n_rows * d == self.n_decay);
+        std.debug.assert(((n_rows - 256) % d) == 0);
+        const n_mat = 1 + (n_rows - 256) / d;
+        const off_r: usize = 0;
+        const off_c = off_r + n_rows;
+        const off_im = off_c + n_mat * d;
+        const off_vb = off_im + ((n_mat + 3) / 4) * 4;
+        const n_floats = off_vb + l * d;
+        std.debug.assert(n_floats <= self.n_total);
+        return .{ .n_rows = n_rows, .n_mat = n_mat, .off_r = off_r, .off_c = off_c, .off_im = off_im, .off_vb = off_vb, .n_floats = n_floats };
+    }
 };
 
 pub const MslotModel = struct {
     layout: MslotLayout,
     mk: MslotKernels,
+    opt_kind: mg.OptKind,
+    v_len: usize,
     d_W_f32: cu.CUdeviceptr,
     d_W_bf16: cu.CUdeviceptr,
     d_grad_f32: cu.CUdeviceptr,
@@ -109,8 +135,13 @@ pub const MslotModel = struct {
     opt_step: u64 = 0,
 
     pub fn init(eng: *mg.GpuEngineV6, gpa: std.mem.Allocator, D: u32, L: u32, M: u32, seed: u64) !MslotModel {
+        return initWithOpt(eng, gpa, D, L, M, seed, .adamw);
+    }
+
+    pub fn initWithOpt(eng: *mg.GpuEngineV6, gpa: std.mem.Allocator, D: u32, L: u32, M: u32, seed: u64, opt_kind: mg.OptKind) !MslotModel {
         const lay = MslotLayout.compute(D, L, M);
         const mk = MslotKernels.init();
+        const v_len: usize = if (opt_kind == .resolvent_adam) lay.resolventAdamState().n_floats else lay.n_total;
 
         const d_W_bf16 = eng.perm_arena.alloc(lay.n_decay * @sizeOf(u16));
         const state_elems: usize = @as(usize, L) * @as(usize, M) * @as(usize, D);
@@ -118,7 +149,7 @@ pub const MslotModel = struct {
         const d_W_f32 = eng.perm_arena.alloc(lay.n_total * @sizeOf(f32));
         const d_grad_f32 = eng.perm_arena.alloc(lay.n_total * @sizeOf(f32));
         const d_m_f32 = eng.perm_arena.alloc(lay.n_total * @sizeOf(f32));
-        const d_v_f32 = eng.perm_arena.alloc(lay.n_total * @sizeOf(f32));
+        const d_v_f32 = eng.perm_arena.alloc(v_len * @sizeOf(f32));
         const d_partial_sq = eng.perm_arena.alloc(256 * @sizeOf(f32));
         const d_scale_norm = eng.perm_arena.alloc(8 * @sizeOf(f32));
 
@@ -164,7 +195,7 @@ pub const MslotModel = struct {
         cu.checkCu(cu.cuMemcpyHtoDAsync_v2(d_W_f32, host_w.ptr, lay.n_total * @sizeOf(f32), eng.stream), "up W");
         cu.checkCu(cu.cuMemsetD32Async(d_grad_f32, 0, lay.n_total, eng.stream), "z g");
         cu.checkCu(cu.cuMemsetD32Async(d_m_f32, 0, lay.n_total, eng.stream), "z m");
-        cu.checkCu(cu.cuMemsetD32Async(d_v_f32, 0, lay.n_total, eng.stream), "z v");
+        cu.checkCu(cu.cuMemsetD32Async(d_v_f32, 0, v_len, eng.stream), "z v");
         cu.checkCu(cu.cuMemsetD32Async(d_live_state_f32, 0, state_elems, eng.stream), "z st");
         cu.checkCu(cu.cuMemsetD32Async(d_scale_norm, 0, 8, eng.stream), "z sn");
 
@@ -178,6 +209,8 @@ pub const MslotModel = struct {
         return .{
             .layout = lay,
             .mk = mk,
+            .opt_kind = opt_kind,
+            .v_len = v_len,
             .d_W_f32 = d_W_f32,
             .d_W_bf16 = d_W_bf16,
             .d_grad_f32 = d_grad_f32,
@@ -887,10 +920,12 @@ pub const MslotModel = struct {
             var args = [_]*anyopaque{ @ptrCast(&psq), @ptrCast(&pls), @ptrCast(&psn), @ptrCast(&pnb), @ptrCast(&plt), @ptrCast(&pinv), @ptrCast(&pmgn) };
             cu.checkCu(cu.cuLaunchKernel(eng.k.finalize_grad_clip, 1, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "gclip");
         }
-        const sf: f64 = @floatFromInt(self.opt_step);
-        const ibc1: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, beta1), sf)));
-        const ibc2: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, beta2), sf)));
-        {
+        if (self.opt_kind == .resolvent_adam) {
+            self.enqueueResolventAdamUpdate(eng, lr, beta1, beta2, eps, wd);
+        } else {
+            const sf: f64 = @floatFromInt(self.opt_step);
+            const ibc1: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, beta1), sf)));
+            const ibc2: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, beta2), sf)));
             var pwf = self.d_W_f32;
             var pwb = self.d_W_bf16;
             var pg = self.d_grad_f32;
@@ -917,5 +952,162 @@ pub const MslotModel = struct {
             return .{ .step_bpb = telem[2], .ema_bpb = telem[3], .grad_norm = telem[1] };
         }
         return .{ .step_bpb = 0.0, .ema_bpb = 0.0, .grad_norm = 0.0 };
+    }
+
+    fn enqueueResolventAdamUpdate(self: *MslotModel, eng: *const mg.GpuEngineV6, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) void {
+        const st = self.layout.resolventAdamState();
+        const D: u32 = self.layout.D;
+        const inv_D: f32 = 1.0 / @as(f32, @floatFromInt(D));
+        const sigma0_sq: f32 = eps * eps;
+        const n_rows_u32: u32 = @intCast(st.n_rows);
+        const n_mat_u32: u32 = @intCast(st.n_mat);
+        const fsz: u64 = @sizeOf(f32);
+        const d_r = self.d_v_f32 + @as(u64, st.off_r) * fsz;
+        const d_c = self.d_v_f32 + @as(u64, st.off_c) * fsz;
+        const d_im = self.d_v_f32 + @as(u64, st.off_im) * fsz;
+        const d_vb = self.d_v_f32 + @as(u64, st.off_vb) * fsz;
+        {
+            var p_g = self.d_grad_f32;
+            var p_sn = self.d_scale_norm;
+            var p_r = d_r;
+            var p_nr = n_rows_u32;
+            var p_d = D;
+            var p_id = inv_D;
+            var p_b2 = beta2;
+            var args = [_]*anyopaque{ @ptrCast(&p_g), @ptrCast(&p_sn), @ptrCast(&p_r), @ptrCast(&p_nr), @ptrCast(&p_d), @ptrCast(&p_id), @ptrCast(&p_b2) };
+            cu.checkCu(cu.cuLaunchKernel(eng.k.radam_row_stats, (n_rows_u32 + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "radam_row_stats");
+        }
+        {
+            var p_g = self.d_grad_f32;
+            var p_sn = self.d_scale_norm;
+            var p_c = d_c;
+            var p_d = D;
+            var p_id = inv_D;
+            var p_b2 = beta2;
+            var args = [_]*anyopaque{ @ptrCast(&p_g), @ptrCast(&p_sn), @ptrCast(&p_c), @ptrCast(&p_d), @ptrCast(&p_id), @ptrCast(&p_b2) };
+            cu.checkCu(cu.cuLaunchKernel(eng.k.radam_col_stats, n_mat_u32, D / 32, 1, 256, 1, 1, 0, eng.stream, &args, null), "radam_col_stats");
+        }
+        {
+            var p_c = d_c;
+            var p_im = d_im;
+            var p_d = D;
+            var p_id = inv_D;
+            var args = [_]*anyopaque{ @ptrCast(&p_c), @ptrCast(&p_im), @ptrCast(&p_d), @ptrCast(&p_id) };
+            cu.checkCu(cu.cuLaunchKernel(eng.k.radam_col_mean, n_mat_u32, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "radam_col_mean");
+        }
+        {
+            std.debug.assert(@popCount(D) == 1);
+            const log2_D: u32 = @ctz(D);
+            const n_total_u32: u32 = @intCast(self.layout.n_total);
+            var p_wf = self.d_W_f32;
+            var p_wb = self.d_W_bf16;
+            var p_g = self.d_grad_f32;
+            var p_m = self.d_m_f32;
+            var p_r = d_r;
+            var p_c = d_c;
+            var p_im = d_im;
+            var p_vb = d_vb;
+            var p_sn = self.d_scale_norm;
+            var p_nd: u32 = @intCast(self.layout.n_decay);
+            var p_nt = n_total_u32;
+            var p_l2d = log2_D;
+            var p_lr = lr;
+            var p_b1 = beta1;
+            var p_b2 = beta2;
+            var p_s0 = sigma0_sq;
+            var p_wd = wd;
+            var args = [_]*anyopaque{
+                @ptrCast(&p_wf), @ptrCast(&p_wb), @ptrCast(&p_g),  @ptrCast(&p_m),  @ptrCast(&p_r),  @ptrCast(&p_c),
+                @ptrCast(&p_im), @ptrCast(&p_vb), @ptrCast(&p_sn), @ptrCast(&p_nd), @ptrCast(&p_nt), @ptrCast(&p_l2d),
+                @ptrCast(&p_lr), @ptrCast(&p_b1), @ptrCast(&p_b2), @ptrCast(&p_s0), @ptrCast(&p_wd),
+            };
+            cu.checkCu(cu.cuLaunchKernel(eng.k.radam_update, (n_total_u32 + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "radam_update");
+        }
+    }
+
+    pub const CkptHeader = extern struct {
+        magic: [8]u8 = "RTRANCKP".*,
+        version: u32 = 2,
+        D: u32,
+        L: u32,
+        M: u32, // stored in same slot as `n_channels`
+        opt_step: u64,
+        n_total: u64,
+    };
+
+    pub fn saveCheckpoint(self: *const MslotModel, gpa: std.mem.Allocator, path_z: [*:0]const u8, eng: *const mg.GpuEngineV6) !void {
+        eng.sync();
+        const n_tot = self.layout.n_total;
+        const n_st = self.stateFloatsPerBatch();
+        const host_buf = try gpa.alloc(f32, @max(n_tot, n_st));
+        defer gpa.free(host_buf);
+
+        const fp = fopen(path_z, "wb") orelse return error.CkptOpenFailed;
+        errdefer _ = fclose(fp);
+
+        const hdr = CkptHeader{
+            .D = self.layout.D,
+            .L = self.layout.L,
+            .M = self.layout.M,
+            .opt_step = self.opt_step,
+            .n_total = n_tot,
+        };
+        if (fwrite(@ptrCast(&hdr), 1, @sizeOf(CkptHeader), fp) != @sizeOf(CkptHeader)) return error.CkptWriteFailed;
+
+        const ptrs = [_]struct { d: cu.CUdeviceptr, len: usize }{
+            .{ .d = self.d_W_f32, .len = n_tot },
+            .{ .d = self.d_m_f32, .len = n_tot },
+            .{ .d = self.d_v_f32, .len = self.v_len },
+            .{ .d = self.d_live_state_f32, .len = n_st },
+        };
+        for (ptrs) |item| {
+            const bytes = item.len * @sizeOf(f32);
+            cu.checkCu(cu.cuMemcpyDtoH_v2(host_buf.ptr, item.d, bytes), "mslot ckpt DtoH");
+            if (fwrite(@ptrCast(host_buf.ptr), 1, bytes, fp) != bytes) return error.CkptWriteFailed;
+        }
+        _ = fflush(fp);
+        _ = fsync(fileno(fp));
+        if (fclose(fp) != 0) return error.CkptCloseFailed;
+    }
+
+    pub fn loadCheckpoint(self: *MslotModel, gpa: std.mem.Allocator, path_z: [*:0]const u8, eng: *const mg.GpuEngineV6) !void {
+        const fp = fopen(path_z, "rb") orelse return error.CkptOpenFailed;
+        defer _ = fclose(fp);
+
+        var hdr: CkptHeader = undefined;
+        if (fread(@ptrCast(&hdr), 1, @sizeOf(CkptHeader), fp) != @sizeOf(CkptHeader)) return error.CkptReadFailed;
+        if (!std.mem.eql(u8, &hdr.magic, "RTRANCKP") or hdr.version != 2) return error.BadCkptMagic;
+        if (hdr.D != self.layout.D or hdr.L != self.layout.L or hdr.M != self.layout.M or hdr.n_total != self.layout.n_total) {
+            return error.CkptShapeMismatch;
+        }
+
+        const n_tot = self.layout.n_total;
+        const n_st = self.stateFloatsPerBatch();
+        const host_buf = try gpa.alloc(f32, @max(n_tot, n_st));
+        defer gpa.free(host_buf);
+
+        const ptrs = [_]struct { d: cu.CUdeviceptr, len: usize }{
+            .{ .d = self.d_W_f32, .len = n_tot },
+            .{ .d = self.d_m_f32, .len = n_tot },
+            .{ .d = self.d_v_f32, .len = self.v_len },
+            .{ .d = self.d_live_state_f32, .len = n_st },
+        };
+        for (ptrs) |item| {
+            const bytes = item.len * @sizeOf(f32);
+            if (fread(@ptrCast(host_buf.ptr), 1, bytes, fp) != bytes) return error.CkptReadFailed;
+            cu.checkCu(cu.cuMemcpyHtoD_v2(item.d, host_buf.ptr, bytes), "mslot ckpt HtoD");
+        }
+        var extra: [1]u8 = undefined;
+        if (fread(&extra, 1, 1, fp) != 0) return error.CkptOptimizerMismatch;
+
+        self.opt_step = hdr.opt_step;
+        cu.checkCu(cu.cuMemsetD32Async(self.d_scale_norm, 0, 8, eng.stream), "zero scale_norm on load");
+        cu.checkCu(cu.cuMemsetD32Async(self.d_grad_f32, 0, n_tot, eng.stream), "zero grad on load");
+        var src = self.d_W_f32;
+        var dst = self.d_W_bf16;
+        var n_u32: u32 = @intCast(self.layout.n_decay);
+        var args = [_]*anyopaque{ @ptrCast(&src), @ptrCast(&dst), @ptrCast(&n_u32) };
+        cu.checkCu(cu.cuLaunchKernel(eng.k.f32_to_bf16, (n_u32 + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "refresh bf16");
+        eng.sync();
     }
 };
