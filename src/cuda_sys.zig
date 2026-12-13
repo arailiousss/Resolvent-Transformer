@@ -96,6 +96,7 @@ pub const CUDA_R_16BF: c_int = 14;
 pub const CUBLAS_OP_N: c_int = 0;
 pub const CUBLAS_OP_T: c_int = 1;
 pub const CUBLAS_COMPUTE_32F: c_int = 68;
+pub const CUBLAS_COMPUTE_32F_FAST_16BF: c_int = 75;
 pub const CUBLAS_GEMM_DEFAULT_TENSOR_OP: c_int = 99;
 
 pub const cublasHandle_t = ?*anyopaque;

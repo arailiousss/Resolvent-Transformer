@@ -20,8 +20,7 @@ pub const MslotKernels = struct {
     bwd_chunk_mats: cu.CUfunction = null,
     prep_bwd: cu.CUfunction = null,
     sum_add_scalar: cu.CUfunction = null,
-    fwd_fused: cu.CUfunction = null,
-    bwd_dh_only: cu.CUfunction = null,
+    chunk_scan_64: cu.CUfunction = null,
 
     pub fn init() MslotKernels {
         var self = MslotKernels{};
@@ -32,8 +31,7 @@ pub const MslotKernels = struct {
         cu.checkCu(cu.cuModuleGetFunction(&self.bwd_chunk_mats, self.cmod, "mslot_bwd_chunk_mats"), "get bwd_chunk_mats");
         cu.checkCu(cu.cuModuleGetFunction(&self.prep_bwd, self.cmod, "mslot_prep_bwd"), "get prep_bwd");
         cu.checkCu(cu.cuModuleGetFunction(&self.sum_add_scalar, self.cmod, "mslot_sum_add_scalar"), "get sum_add_scalar");
-        cu.checkCu(cu.cuModuleGetFunction(&self.fwd_fused, self.cmod, "mslot_fwd_fused"), "get fwd_fused");
-        cu.checkCu(cu.cuModuleGetFunction(&self.bwd_dh_only, self.cmod, "mslot_bwd_dh_only"), "get bwd_dh_only");
+        cu.checkCu(cu.cuModuleGetFunction(&self.chunk_scan_64, self.cmod, "mslot_chunk_scan_64"), "get chunk_scan_64");
         return self;
     }
 };
@@ -269,6 +267,7 @@ pub const MslotModel = struct {
         const bd_bytes = @as(usize, B) * d_usz * @sizeOf(f32);
         const nc_mat = nc_usz * 1024 * @sizeOf(f32);
         const nc_md = nc_usz * md_bytes;
+        const nc_mm = nc_usz * m_usz * m_usz * @sizeOf(f32);
 
         const d_X = eng.work_arena.alloc((l_usz + 1) * td_f32);
         const d_Xn = eng.work_arena.alloc((l_usz + 1) * td_bf16);
@@ -281,9 +280,18 @@ pub const MslotModel = struct {
         const d_g = eng.work_arena.alloc(l_usz * t_f32);
         const d_a_rs = eng.work_arena.alloc(l_usz * t_f32);
         const d_q_rs = eng.work_arena.alloc(l_usz * t_f32);
-        const d_H_hist = if (do_backward) eng.work_arena.alloc(l_usz * nc_md) else 0;
+        const d_T_inv_all = eng.work_arena.alloc(l_usz * nc_mat);
+        const d_QA_all = eng.work_arena.alloc(l_usz * nc_mat);
+        const d_AA_all = eng.work_arena.alloc(l_usz * nc_mat);
+        const d_K0_all = eng.work_arena.alloc(l_usz * tm_f32);
+        const d_Mmats_all = eng.work_arena.alloc(l_usz * nc_mm);
+        const d_H_hist = eng.work_arena.alloc(l_usz * nc_md);
         const d_W_eff = eng.work_arena.alloc(l_usz * td_f32);
         const d_Y_bf16 = eng.work_arena.alloc(l_usz * td_bf16);
+        const d_A_sc = eng.work_arena.alloc(tm_f32);
+        const d_U_sc = eng.work_arena.alloc(td_f32);
+        const d_Q_mats = eng.work_arena.alloc(nc_md);
+        const d_Y_f32 = eng.work_arena.alloc(td_f32);
         const d_UG_1d = eng.work_arena.alloc(l_usz * t_usz * 2 * d_usz * @sizeOf(f32));
         const d_H1d_f32 = eng.work_arena.alloc(l_usz * td_f32);
         const d_h1d_init = eng.work_arena.alloc(l_usz * bd_bytes);
@@ -399,7 +407,7 @@ pub const MslotModel = struct {
                 continue;
             }
 
-            // Odd layer: Fused 512-CTA Register-Resident M-Slot Householder Forward (1 single launch!)
+            // Odd layer: 128-Chunk Associative WY Forward (100% parallel GEMMs + 15us chunk scan!)
             const d_U_l = d_U + l * td_f32;
             const d_A_l = d_A + l * tm_f32;
             const d_Q_l = d_Q + l * tm_f32;
@@ -407,7 +415,12 @@ pub const MslotModel = struct {
             const d_g_l = d_g + l * t_f32;
             const d_ars_l = d_a_rs + l * t_f32;
             const d_qrs_l = d_q_rs + l * t_f32;
-            const d_Hh_l = if (do_backward) (d_H_hist + l * nc_md) else 0;
+            const d_Ti_l = d_T_inv_all + l * nc_mat;
+            const d_QA_l = d_QA_all + l * nc_mat;
+            const d_AA_l = d_AA_all + l * nc_mat;
+            const d_K0_l = d_K0_all + l * tm_f32;
+            const d_Mm_l = d_Mmats_all + l * nc_mm;
+            const d_Hh_l = d_H_hist + l * nc_md;
             const d_W_l = d_W_eff + l * td_f32;
 
             cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, T, P, D, 1.0, d_Xn_l, cu.CUDA_R_16BF, self.ptrWBf16(self.layout.offWIn(l)), cu.CUDA_R_16BF, 0.0, d_P_tmp, cu.CUDA_R_32F);
@@ -429,22 +442,75 @@ pub const MslotModel = struct {
                 cu.checkCu(cu.cuLaunchKernel(self.mk.prep_fwd, (T + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "prep_fwd");
             }
             {
-                var pu = d_U_l;
                 var pa = d_A_l;
                 var pq = d_Q_l;
                 var pb = d_beta_l;
+                var pti = d_Ti_l;
+                var pqa = d_QA_l;
+                var paa = d_AA_l;
+                var pnc = NC;
+                var pm = M;
+                var args = [_]*anyopaque{ @ptrCast(&pa), @ptrCast(&pq), @ptrCast(&pb), @ptrCast(&pti), @ptrCast(&pqa), @ptrCast(&paa), @ptrCast(&pnc), @ptrCast(&pm) };
+                cu.checkCu(cu.cuLaunchKernel(self.mk.build_T_inv_and_QA, NC, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "build_T_inv");
+            }
+            // `A_sc = diag(beta) * A`, `U_sc = diag(beta) * U`
+            {
+                var pa = d_A_l;
+                var pb = d_A_l;
+                var pbt = d_beta_l;
+                var po = d_A_sc;
+                var pt = T;
+                var pm = M;
+                var psub: u32 = 0;
+                var args = [_]*anyopaque{ @ptrCast(&pa), @ptrCast(&pb), @ptrCast(&pbt), @ptrCast(&po), @ptrCast(&pt), @ptrCast(&pm), @ptrCast(&psub) };
+                cu.checkCu(cu.cuLaunchKernel(self.mk.scale_sub_f32, (T * M + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "A_sc");
+            }
+            {
+                var pa = d_U_l;
+                var pb = d_U_l;
+                var pbt = d_beta_l;
+                var po = d_U_sc;
+                var pt = T;
+                var pd = D;
+                var psub: u32 = 0;
+                var args = [_]*anyopaque{ @ptrCast(&pa), @ptrCast(&pb), @ptrCast(&pbt), @ptrCast(&po), @ptrCast(&pt), @ptrCast(&pd), @ptrCast(&psub) };
+                cu.checkCu(cu.cuLaunchKernel(self.mk.scale_sub_f32, (T * D + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "U_sc");
+            }
+            const st_32d: usize = 32 * d_usz;
+            const st_32m: usize = 32 * m_usz;
+            const st_md: usize = m_usz * d_usz;
+            const st_mm: usize = m_usz * m_usz;
+            const st_3232: usize = 1024;
+            // `K_0 = T_inv * A_sc` ([32, M]), `W_l = B_0 = T_inv * U_sc` ([32, D])
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 32, M, 32, 1.0, d_Ti_l, cu.CUDA_R_32F, st_3232, d_A_sc, cu.CUDA_R_32F, st_32m, 0.0, d_K0_l, cu.CUDA_R_32F, st_32m, NC);
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 32, D, 32, 1.0, d_Ti_l, cu.CUDA_R_32F, st_3232, d_U_sc, cu.CUDA_R_32F, st_32d, 0.0, d_W_l, cu.CUDA_R_32F, st_32d, NC);
+            // `M_mats = -A^T * K_0` ([M, M]), `Q_mats = A^T * B_0` ([M, D])
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, M, M, 32, -1.0, d_A_l, cu.CUDA_R_32F, st_32m, d_K0_l, cu.CUDA_R_32F, st_32m, 0.0, d_Mm_l, cu.CUDA_R_32F, st_mm, NC);
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, M, D, 32, 1.0, d_A_l, cu.CUDA_R_32F, st_32m, d_W_l, cu.CUDA_R_32F, st_32d, 0.0, d_Q_mats, cu.CUDA_R_32F, st_md, NC);
+            // 128-chunk scan: `H_hist[c] = H`, `H = H + M_c * H + Q_c`
+            {
+                var pm = d_Mm_l;
+                var pq = d_Q_mats;
                 var ph = d_st_l;
                 var phh = d_Hh_l;
-                var pah0: cu.CUdeviceptr = 0;
-                var pw = d_W_l;
-                var pyb = d_Yb_l;
                 var pB = B;
-                var pC = C;
+                var pnch = n_ch;
                 var pD = D;
                 var pM = M;
-                var psv: u32 = if (do_backward) 1 else 0;
-                var args = [_]*anyopaque{ @ptrCast(&pu), @ptrCast(&pa), @ptrCast(&pq), @ptrCast(&pb), @ptrCast(&ph), @ptrCast(&phh), @ptrCast(&pah0), @ptrCast(&pw), @ptrCast(&pyb), @ptrCast(&pB), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM), @ptrCast(&psv) };
-                cu.checkCu(cu.cuLaunchKernel(self.mk.fwd_fused, D, B, 1, 32, 1, 1, 0, eng.stream, &args, null), "fwd_fused");
+                var pbwd: u32 = 0;
+                var args = [_]*anyopaque{ @ptrCast(&pm), @ptrCast(&pq), @ptrCast(&ph), @ptrCast(&phh), @ptrCast(&pB), @ptrCast(&pnch), @ptrCast(&pD), @ptrCast(&pM), @ptrCast(&pbwd) };
+                cu.checkCu(cu.cuLaunchKernel(self.mk.chunk_scan_64, D / 8, B, 1, 256, 1, 1, 0, eng.stream, &args, null), "chunk_scan_fwd");
+            }
+            // `W = B_0 - K_0 * H_hist`, `Y = Q * H_hist + QA_tril * W`
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 32, D, M, -1.0, d_K0_l, cu.CUDA_R_32F, st_32m, d_Hh_l, cu.CUDA_R_32F, st_md, 1.0, d_W_l, cu.CUDA_R_32F, st_32d, NC);
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 32, D, M, 1.0, d_Q_l, cu.CUDA_R_32F, st_32m, d_Hh_l, cu.CUDA_R_32F, st_md, 0.0, d_Y_f32, cu.CUDA_R_32F, st_32d, NC);
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 32, D, 32, 1.0, d_QA_l, cu.CUDA_R_32F, st_3232, d_W_l, cu.CUDA_R_32F, st_32d, 1.0, d_Y_f32, cu.CUDA_R_32F, st_32d, NC);
+            {
+                var ps = d_Y_f32;
+                var pd = d_Yb_l;
+                var pn: u32 = T * D;
+                var args = [_]*anyopaque{ @ptrCast(&ps), @ptrCast(&pd), @ptrCast(&pn) };
+                cu.checkCu(cu.cuLaunchKernel(eng.k.f32_to_bf16, (pn + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "Y bf16");
             }
             cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, T, D, D, 1.0, d_Yb_l, cu.CUDA_R_16BF, self.ptrWBf16(self.layout.offWOut(l)), cu.CUDA_R_16BF, 0.0, d_proj, cu.CUDA_R_32F);
             {
@@ -490,9 +556,6 @@ pub const MslotModel = struct {
         const d_dA = eng.work_arena.alloc(tm_f32);
         const d_dQ = eng.work_arena.alloc(tm_f32);
         const d_dH_hist = eng.work_arena.alloc(nc_md);
-        const d_T_inv = eng.work_arena.alloc(nc_mat);
-        const d_QA_tril = eng.work_arena.alloc(nc_mat);
-        const d_AA_strict = eng.work_arena.alloc(nc_mat);
         const d_dT_sc = eng.work_arena.alloc(nc_mat);
         const d_dQA = eng.work_arena.alloc(nc_mat);
         const d_dbeta = eng.work_arena.alloc(t_f32);
@@ -610,7 +673,7 @@ pub const MslotModel = struct {
                 continue;
             }
 
-            // Odd layer backward: 512-CTA `dH` pass + 100% Parallel Strided-Batched WY GEMMs (0 atomics!)
+            // Odd layer backward: 128-Chunk Associative WY Backward (100% parallel GEMMs + 15us chunk scan!)
             const d_U_l = d_U + l_rev * td_f32;
             const d_A_l = d_A + l_rev * tm_f32;
             const d_Q_l = d_Q + l_rev * tm_f32;
@@ -618,47 +681,43 @@ pub const MslotModel = struct {
             const d_g_l = d_g + l_rev * t_f32;
             const d_ars_l = d_a_rs + l_rev * t_f32;
             const d_qrs_l = d_q_rs + l_rev * t_f32;
+            const d_Ti_l = d_T_inv_all + l_rev * nc_mat;
+            const d_QA_l = d_QA_all + l_rev * nc_mat;
+            const d_AA_l = d_AA_all + l_rev * nc_mat;
+            const d_K0_l = d_K0_all + l_rev * tm_f32;
+            const d_Mm_l = d_Mmats_all + l_rev * nc_mm;
             const d_Hh_l = d_H_hist + l_rev * nc_md;
             const d_W_l = d_W_eff + l_rev * td_f32;
-
-            {
-                var pa = d_A_l;
-                var pq = d_Q_l;
-                var pb = d_beta_l;
-                var pti = d_T_inv;
-                var pqa = d_QA_tril;
-                var paa = d_AA_strict;
-                var pnc = NC;
-                var pm = M;
-                var args = [_]*anyopaque{ @ptrCast(&pa), @ptrCast(&pq), @ptrCast(&pb), @ptrCast(&pti), @ptrCast(&pqa), @ptrCast(&paa), @ptrCast(&pnc), @ptrCast(&pm) };
-                cu.checkCu(cu.cuLaunchKernel(self.mk.build_T_inv_and_QA, NC, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "build_T_inv");
-            }
-            {
-                var pa = d_A_l;
-                var pq = d_Q_l;
-                var pb = d_beta_l;
-                var pdy = d_dY;
-                var pdhh = d_dH_hist;
-                var pB = B;
-                var pC = C;
-                var pD = D;
-                var pM = M;
-                var args = [_]*anyopaque{ @ptrCast(&pa), @ptrCast(&pq), @ptrCast(&pb), @ptrCast(&pdy), @ptrCast(&pdhh), @ptrCast(&pB), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM) };
-                cu.checkCu(cu.cuLaunchKernel(self.mk.bwd_dh_only, D, B, 1, 32, 1, 1, 0, eng.stream, &args, null), "bwd_dh_only");
-            }
 
             const st_32d: usize = 32 * d_usz;
             const st_32m: usize = 32 * m_usz;
             const st_md: usize = m_usz * d_usz;
             const st_3232: usize = 1024;
 
-            // `AH0 = A * H_hist` ([32, M] x [M, D])
+            // 1. `dW_base = QA_tril^T * dY`, `dR = Q^T * dY - K_0^T * dW_base`
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, 32, D, 32, 1.0, d_QA_l, cu.CUDA_R_32F, st_3232, d_dY, cu.CUDA_R_32F, st_32d, 0.0, d_dW, cu.CUDA_R_32F, st_32d, NC);
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, M, D, 32, 1.0, d_Q_l, cu.CUDA_R_32F, st_32m, d_dY, cu.CUDA_R_32F, st_32d, 0.0, d_Q_mats, cu.CUDA_R_32F, st_md, NC);
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, M, D, 32, -1.0, d_K0_l, cu.CUDA_R_32F, st_32m, d_dW, cu.CUDA_R_32F, st_32d, 1.0, d_Q_mats, cu.CUDA_R_32F, st_md, NC);
+
+            // 2. 128-chunk reverse scan: `dH_hist[c] = dH`, `dH = dH + M_c^T * dH + dR_c`
+            {
+                var pm = d_Mm_l;
+                var pq = d_Q_mats;
+                var ph: cu.CUdeviceptr = 0;
+                var pdhh = d_dH_hist;
+                var pB = B;
+                var pnch = n_ch;
+                var pD = D;
+                var pM = M;
+                var pbwd: u32 = 1;
+                var args = [_]*anyopaque{ @ptrCast(&pm), @ptrCast(&pq), @ptrCast(&ph), @ptrCast(&pdhh), @ptrCast(&pB), @ptrCast(&pnch), @ptrCast(&pD), @ptrCast(&pM), @ptrCast(&pbwd) };
+                cu.checkCu(cu.cuLaunchKernel(self.mk.chunk_scan_64, D / 8, B, 1, 256, 1, 1, 0, eng.stream, &args, null), "chunk_scan_bwd");
+            }
+
+            // 3. `AH0 = A * H_hist`, `dW += A * dH_hist`, `dB = T_inv^T * dW`
             cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 32, D, M, 1.0, d_A_l, cu.CUDA_R_32F, st_32m, d_Hh_l, cu.CUDA_R_32F, st_md, 0.0, d_AH0, cu.CUDA_R_32F, st_32d, NC);
-            // `dW = QA_tril^T * dY + A * dH_hist`
-            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, 32, D, 32, 1.0, d_QA_tril, cu.CUDA_R_32F, st_3232, d_dY, cu.CUDA_R_32F, st_32d, 0.0, d_dW, cu.CUDA_R_32F, st_32d, NC);
             cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 32, D, M, 1.0, d_A_l, cu.CUDA_R_32F, st_32m, d_dH_hist, cu.CUDA_R_32F, st_md, 1.0, d_dW, cu.CUDA_R_32F, st_32d, NC);
-            // `dB = T_inv^T * dW`
-            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, 32, D, 32, 1.0, d_T_inv, cu.CUDA_R_32F, st_3232, d_dW, cu.CUDA_R_32F, st_32d, 0.0, d_dB, cu.CUDA_R_32F, st_32d, NC);
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, 32, D, 32, 1.0, d_Ti_l, cu.CUDA_R_32F, st_3232, d_dW, cu.CUDA_R_32F, st_32d, 0.0, d_dB, cu.CUDA_R_32F, st_32d, NC);
             // `dU = diag(beta) * dB`
             {
                 var pa = d_dB;
@@ -675,21 +734,21 @@ pub const MslotModel = struct {
             cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, 32, M, D, 1.0, d_W_l, cu.CUDA_R_32F, st_32d, d_dH_hist, cu.CUDA_R_32F, st_md, 0.0, d_dA, cu.CUDA_R_32F, st_32m, NC);
             cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, 32, M, D, -1.0, d_dU, cu.CUDA_R_32F, st_32d, d_Hh_l, cu.CUDA_R_32F, st_md, 1.0, d_dA, cu.CUDA_R_32F, st_32m, NC);
             cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, 32, M, D, 1.0, d_dY, cu.CUDA_R_32F, st_32d, d_Hh_l, cu.CUDA_R_32F, st_md, 0.0, d_dQ, cu.CUDA_R_32F, st_32m, NC);
-            // `dT_sc`, `dQA`, `dbeta`
+            // `dT_sc = -dB @ W^T`, `dQA = dY @ W^T` via cuBLAS strided-batched GEMMs, then mask + `dbeta`
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, 32, 32, D, -1.0, d_dB, cu.CUDA_R_32F, st_32d, d_W_l, cu.CUDA_R_32F, st_32d, 0.0, d_dT_sc, cu.CUDA_R_32F, st_3232, NC);
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, 32, 32, D, 1.0, d_dY, cu.CUDA_R_32F, st_32d, d_W_l, cu.CUDA_R_32F, st_32d, 0.0, d_dQA, cu.CUDA_R_32F, st_3232, NC);
             {
                 var pdb = d_dB;
-                var pw = d_W_l;
                 var pu = d_U_l;
                 var pah = d_AH0;
-                var pdy = d_dY;
-                var paa = d_AA_strict;
+                var paa = d_AA_l;
                 var pbt = d_beta_l;
                 var pdt = d_dT_sc;
                 var pdqa = d_dQA;
                 var pdbt = d_dbeta;
                 var pnc = NC;
                 var pd = D;
-                var args = [_]*anyopaque{ @ptrCast(&pdb), @ptrCast(&pw), @ptrCast(&pu), @ptrCast(&pah), @ptrCast(&pdy), @ptrCast(&paa), @ptrCast(&pbt), @ptrCast(&pdt), @ptrCast(&pdqa), @ptrCast(&pdbt), @ptrCast(&pnc), @ptrCast(&pd) };
+                var args = [_]*anyopaque{ @ptrCast(&pdb), @ptrCast(&pu), @ptrCast(&pah), @ptrCast(&paa), @ptrCast(&pbt), @ptrCast(&pdt), @ptrCast(&pdqa), @ptrCast(&pdbt), @ptrCast(&pnc), @ptrCast(&pd) };
                 cu.checkCu(cu.cuLaunchKernel(self.mk.bwd_chunk_mats, NC, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "bwd_chunk_mats");
             }
             // Intra-chunk `dQ += dQA * A`, `dA += dQA^T * Q + dT_sc * A + dT_sc^T * A`

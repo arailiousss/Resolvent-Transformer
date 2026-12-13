@@ -53,11 +53,21 @@ inline fn rcpExactF32(d: f32) f32 {
     return fmaF32(y0, e, y0);
 }
 
-var sm_T: [32 * 32]f32 align(16) addrspace(.shared) = undefined;
-var sm_Tinv: [32 * 32]f32 align(16) addrspace(.shared) = undefined;
+var sm_T: [32 * 33]f32 align(16) addrspace(.shared) = undefined;
+var sm_Tinv: [32 * 33]f32 align(16) addrspace(.shared) = undefined;
+var sm_M64: [64 * 65]f32 align(16) addrspace(.shared) = undefined;
 
-inline fn smemPtrU32(ptr: *addrspace(.shared) [32 * 32]f32) u32 {
+inline fn smemPtrU32(ptr: *addrspace(.shared) [32 * 33]f32) u32 {
     return asm ("cvt.u32.u64 %[ret], %[p];" : [ret] "=r" (-> u32) : [p] "l" (@intFromPtr(ptr)));
+}
+inline fn smemM64PtrU32(ptr: *addrspace(.shared) [64 * 65]f32) u32 {
+    return asm ("cvt.u32.u64 %[ret], %[p];" : [ret] "=r" (-> u32) : [p] "l" (@intFromPtr(ptr)));
+}
+inline fn shflIdxF32(val: f32, src_lane: u32) f32 {
+    return asm ("shfl.sync.idx.b32 %[ret], %[v], %[s], 31, 0xffffffff;"
+        : [ret] "=f" (-> f32)
+        : [v] "f" (val), [s] "r" (src_lane),
+    );
 }
 inline fn ldSharedF32(base: u32, idx: u32) f32 {
     return asm ("ld.shared.f32 %[ret], [%[addr]];" : [ret] "=f" (-> f32) : [addr] "r" (base + idx * 4));
@@ -177,14 +187,11 @@ export fn mslot_build_T_inv_and_QA(
         out_QA_tril_f32[out_idx] = if (i >= j) qa else 0.0;
         out_AA_strict_f32[out_idx] = if (i > j) aa else 0.0;
         const tv: f32 = if (i == j) 1.0 else if (i > j) (beta_f32[t0 + i] * aa) else 0.0;
-        stSharedF32(t_sm, i * 32 + j, tv);
-        stSharedF32(ti_sm, i * 32 + j, if (i == j) 1.0 else 0.0);
+        stSharedF32(t_sm, i * 33 + j, tv);
+        stSharedF32(ti_sm, i * 33 + j, if (i == j) 1.0 else 0.0);
     }
     barSync();
 
-    // 2. Exact forward substitution for `T_inv = T^{-1}`:
-    //    For each row `i = 1..31`, all `32` columns `j < i` are independent!
-    //    Parallelize over `j = tid` (`tid < 32` computes `T_inv[i, j]`).
     if (tid < 32) {
         const j = tid;
         var i: u32 = 1;
@@ -193,9 +200,9 @@ export fn mslot_build_T_inv_and_QA(
                 var sum: f32 = 0.0;
                 var k: u32 = j;
                 while (k < i) : (k += 1) {
-                    sum = fmaF32(ldSharedF32(t_sm, i * 32 + k), ldSharedF32(ti_sm, k * 32 + j), sum);
+                    sum = fmaF32(ldSharedF32(t_sm, i * 33 + k), ldSharedF32(ti_sm, k * 33 + j), sum);
                 }
-                stSharedF32(ti_sm, i * 32 + j, -sum);
+                stSharedF32(ti_sm, i * 33 + j, -sum);
             }
         }
     }
@@ -206,7 +213,7 @@ export fn mslot_build_T_inv_and_QA(
         const i: u32 = warp * 4 + @as(u32, @intCast(r));
         const j: u32 = lane;
         const out_idx = @as(usize, ch) * 1024 + @as(usize, i) * 32 + @as(usize, j);
-        out_T_inv_f32[out_idx] = ldSharedF32(ti_sm, i * 32 + j);
+        out_T_inv_f32[out_idx] = ldSharedF32(ti_sm, i * 33 + j);
     }
 }
 
@@ -230,19 +237,18 @@ export fn mslot_scale_sub_f32(
     out_f32[idx] = beta_f32[t] * diff;
 }
 
-/// 4. Backward chunk helper: computes `dT_scaled [NC, 32, 32]`, `dQA_tril [NC, 32, 32]`,
-///    and exact `dbeta [T] = dot(dB[i], U[i] - AH0[i]) - sum_{j < i} dot(dB[i], W[j]) * AA[i, j]`.
+/// 4. Fast masked backward chunk helper (`~5 us`):
+///    Inputs `dT_io [NC, 32, 32] = -dB @ W^T` and `dQA_io [NC, 32, 32] = dY @ W^T` are precomputed by cuBLAS!
+///    Applies `tril_strict` + `beta[i]` scaling to `dT_io`, `tril` to `dQA_io`, and reduces exact `dbeta [T]`.
 ///    Launch: `grid = (NC, 1, 1)`, `block = (256, 1, 1)`.
 export fn mslot_bwd_chunk_mats(
     dB_f32: [*]addrspace(.global) const f32,
-    W_f32: [*]addrspace(.global) const f32,
     U_f32: [*]addrspace(.global) const f32,
     AH0_f32: [*]addrspace(.global) const f32,
-    dY_f32: [*]addrspace(.global) const f32,
     AA_strict_f32: [*]addrspace(.global) const f32,
     beta_f32: [*]addrspace(.global) const f32,
-    out_dT_scaled_f32: [*]addrspace(.global) f32,
-    out_dQA_tril_f32: [*]addrspace(.global) f32,
+    inout_dT_f32: [*]addrspace(.global) f32,
+    inout_dQA_f32: [*]addrspace(.global) f32,
     out_dbeta_f32: [*]addrspace(.global) f32,
     NC: u32,
     D: u32,
@@ -261,28 +267,14 @@ export fn mslot_bwd_chunk_mats(
         const j: u32 = lane;
         const out_idx = @as(usize, ch) * 1024 + @as(usize, i) * 32 + @as(usize, j);
         const ti = t0 + @as(usize, i);
-        const tj = t0 + @as(usize, j);
 
-        var dt_ij: f32 = 0.0;
-        var dqa_ij: f32 = 0.0;
-        if (i >= j) {
-            const dbi = ti * d_usz;
-            const wj = tj * d_usz;
-            var d: u32 = 0;
-            while (d < D) : (d += 1) {
-                const wv = W_f32[wj + d];
-                dqa_ij = fmaF32(dY_f32[dbi + d], wv, dqa_ij);
-                if (i > j) dt_ij = fmaF32(-dB_f32[dbi + d], wv, dt_ij);
-            }
-        }
-        out_dQA_tril_f32[out_idx] = if (i >= j) dqa_ij else 0.0;
-        out_dT_scaled_f32[out_idx] = if (i > j) (dt_ij * beta_f32[ti]) else 0.0;
+        const dt_ij: f32 = if (i > j) inout_dT_f32[out_idx] else 0.0;
+        inout_dQA_f32[out_idx] = if (i >= j) inout_dQA_f32[out_idx] else 0.0;
+        inout_dT_f32[out_idx] = if (i > j) (dt_ij * beta_f32[ti]) else 0.0;
 
-        // Reduce `dT_ij * AA_strict[i, j]` across `j = 0..31` for `dbeta[ti]`:
         const contrib_t: f32 = if (i > j) (dt_ij * AA_strict_f32[out_idx]) else 0.0;
         const sum_t = warpSumF32(contrib_t);
 
-        // Also compute `dot(dB[ti], U[ti] - AH0[ti])` in parallel across `lane = 0..31`:
         var contrib_b: f32 = 0.0;
         var d: u32 = lane;
         while (d < D) : (d += 32) {
@@ -546,5 +538,115 @@ export fn mslot_bwd_dh_only(
         const du = beta_f32[bt] * dw;
         dh0 = fmaF32(-du, a0, dh0);
         dh1 = fmaF32(-du, a1, dh1);
+    }
+}
+
+/// 9. 128-Chunk Associative Matrix Scan (`M <= 64`, `D % 8 == 0`):
+///    - `is_bwd == 0` (Forward):  `H_hist[c] = H`, then `H = H + M_c * H + Q_c` (`c = 0 .. n_ch - 1`), updates `inout_H`.
+///    - `is_bwd == 1` (Backward): `dH_hist[c] = dH`, then `dH = dH + M_c^T * dH + dR_c` (`c = n_ch - 1 .. 0`, starts `dH = 0`).
+///    8 warps/CTA share `M_c [M, M]` in `16 KiB` SMEM (`0` atomics, `~15 us` for `4,096` tokens!).
+///    Launch: `grid = (D / 8, B, 1)`, `block = (256, 1, 1)`.
+export fn mslot_chunk_scan_64(
+    M_mats_f32: [*]addrspace(.global) const f32, // [B, n_ch, M, M] (`M_c = -A_c^T K_0`)
+    Q_mats_f32: [*]addrspace(.global) const f32, // [B, n_ch, M, D] (`Q_c = A_c^T B_0` fwd, `dR_c` bwd)
+    inout_H_f32: [*]addrspace(.global) f32, // [B, M, D] (live state for fwd; unused for bwd)
+    out_H_hist_f32: [*]addrspace(.global) f32, // [B, n_ch, M, D]
+    B: u32,
+    n_ch: u32,
+    D: u32,
+    M: u32,
+    is_bwd: u32,
+) callconv(.nvptx_kernel) void {
+    const tid = tidX();
+    const warp = tid >> 5;
+    const lane = tid & 31;
+    const d = ctaidX() * 8 + warp;
+    const b = ctaidY();
+    if (b >= B) return;
+
+    const d_usz: usize = D;
+    const m_usz: usize = M;
+    const mm_usz: usize = m_usz * m_usz;
+    const md_usz: usize = m_usz * d_usz;
+    const nch_usz: usize = n_ch;
+
+    const has0 = lane < M;
+    const has1 = (lane + 32) < M;
+    const h_base: usize = @as(usize, b) * md_usz;
+
+    var h0: f32 = if (is_bwd == 0 and has0 and d < D) inout_H_f32[h_base + @as(usize, lane) * d_usz + d] else 0.0;
+    var h1: f32 = if (is_bwd == 0 and has1 and d < D) inout_H_f32[h_base + @as(usize, lane + 32) * d_usz + d] else 0.0;
+
+    const sm_m = smemM64PtrU32(&sm_M64);
+    const m_b_base: usize = @as(usize, b) * nch_usz * mm_usz;
+    const q_b_base: usize = @as(usize, b) * nch_usz * md_usz;
+
+    var step: u32 = 0;
+    while (step < n_ch) : (step += 1) {
+        const c: u32 = if (is_bwd == 0) step else (n_ch - 1 - step);
+        const c_usz: usize = c;
+
+        // 1. Save current state into `out_H_hist[b, c, :, d]`
+        if (d < D) {
+            const ho = q_b_base + c_usz * md_usz;
+            if (has0) out_H_hist_f32[ho + @as(usize, lane) * d_usz + d] = h0;
+            if (has1) out_H_hist_f32[ho + @as(usize, lane + 32) * d_usz + d] = h1;
+        }
+
+        // 2. Cooperatively load `M_c [M, M]` into SMEM with stride `65` (`256` threads, 0 bank conflicts, 0 div.u32!)
+        const m_off = m_b_base + c_usz * mm_usz;
+        const log2_m: u5 = @intCast(@ctz(M));
+        const m_mask: u32 = M - 1;
+        var idx: u32 = tid;
+        while (idx < M * M) : (idx += 256) {
+            const r = idx >> log2_m;
+            const col = idx & m_mask;
+            stSharedF32(sm_m, r * 65 + col, M_mats_f32[m_off + idx]);
+        }
+        barSync();
+
+        // 3. Each warp computes `h_next = h + M_c * h + Q_c` (or `M_c^T * h + dR_c` for bwd)
+        if (d < D) {
+            var acc0: f32 = h0;
+            var acc1: f32 = h1;
+            const m0_lim: u32 = @min(M, 32);
+            var k: u32 = 0;
+            while (k < m0_lim) : (k += 1) {
+                const hk = shflIdxF32(h0, k);
+                if (has0) {
+                    const m_idx = if (is_bwd == 0) (lane * 65 + k) else (k * 65 + lane);
+                    acc0 = fmaF32(ldSharedF32(sm_m, m_idx), hk, acc0);
+                }
+                if (has1) {
+                    const m_idx = if (is_bwd == 0) ((lane + 32) * 65 + k) else (k * 65 + (lane + 32));
+                    acc1 = fmaF32(ldSharedF32(sm_m, m_idx), hk, acc1);
+                }
+            }
+            if (M > 32) {
+                const m1_lim: u32 = M - 32;
+                k = 0;
+                while (k < m1_lim) : (k += 1) {
+                    const hk = shflIdxF32(h1, k);
+                    const kk = k + 32;
+                    if (has0) {
+                        const m_idx = if (is_bwd == 0) (lane * 65 + kk) else (kk * 65 + lane);
+                        acc0 = fmaF32(ldSharedF32(sm_m, m_idx), hk, acc0);
+                    }
+                    if (has1) {
+                        const m_idx = if (is_bwd == 0) ((lane + 32) * 65 + kk) else (kk * 65 + (lane + 32));
+                        acc1 = fmaF32(ldSharedF32(sm_m, m_idx), hk, acc1);
+                    }
+                }
+            }
+            const qo = q_b_base + c_usz * md_usz;
+            if (has0) h0 = acc0 + Q_mats_f32[qo + @as(usize, lane) * d_usz + d];
+            if (has1) h1 = acc1 + Q_mats_f32[qo + @as(usize, lane + 32) * d_usz + d];
+        }
+        barSync();
+    }
+
+    if (is_bwd == 0 and d < D) {
+        if (has0) inout_H_f32[h_base + @as(usize, lane) * d_usz + d] = h0;
+        if (has1) inout_H_f32[h_base + @as(usize, lane + 32) * d_usz + d] = h1;
     }
 }

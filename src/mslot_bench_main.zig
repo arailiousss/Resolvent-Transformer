@@ -881,11 +881,13 @@ const MslotGpuModel = struct {
 
             // 6. Compute `dT_scaled`, `dQA_tril`, and `dbeta` across all NC chunks in parallel
             {
+                const st_32d: usize = 32 * d_usz;
+                const st_3232: usize = 1024;
+                cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, 32, 32, D, -1.0, d_dB, cu.CUDA_R_32F, st_32d, d_W_l, cu.CUDA_R_32F, st_32d, 0.0, d_dT_sc, cu.CUDA_R_32F, st_3232, NC);
+                cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, 32, 32, D, 1.0, d_dY, cu.CUDA_R_32F, st_32d, d_W_l, cu.CUDA_R_32F, st_32d, 0.0, d_dQA, cu.CUDA_R_32F, st_3232, NC);
                 var pdb = d_dB;
-                var pw = d_W_l;
                 var pu = d_U_l;
                 var pah = d_AH0_l;
-                var pdy = d_dY;
                 var paa = d_AA_l;
                 var pbt = d_beta_l;
                 var pdt = d_dT_sc;
@@ -893,7 +895,7 @@ const MslotGpuModel = struct {
                 var pdbt = d_dbeta;
                 var pnc = NC;
                 var pd = D;
-                var args = [_]*anyopaque{ @ptrCast(&pdb), @ptrCast(&pw), @ptrCast(&pu), @ptrCast(&pah), @ptrCast(&pdy), @ptrCast(&paa), @ptrCast(&pbt), @ptrCast(&pdt), @ptrCast(&pdqa), @ptrCast(&pdbt), @ptrCast(&pnc), @ptrCast(&pd) };
+                var args = [_]*anyopaque{ @ptrCast(&pdb), @ptrCast(&pu), @ptrCast(&pah), @ptrCast(&paa), @ptrCast(&pbt), @ptrCast(&pdt), @ptrCast(&pdqa), @ptrCast(&pdbt), @ptrCast(&pnc), @ptrCast(&pd) };
                 cu.checkCu(cu.cuLaunchKernel(mk.bwd_chunk_mats, NC, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "bwd_chunk_mats");
             }
 
