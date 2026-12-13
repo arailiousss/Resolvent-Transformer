@@ -201,12 +201,12 @@ const LivingEntityCpu = struct {
                 self.ug[r] = dotSimd(W_in[r * d ..][0..d], self.x_n);
             }
 
-            // Line 5: `const g = g_raw + L.b_g; L.h = (L.h + g*g*u) / (1.0 + g*g);`
+            // Line 5: `const g = g_raw + L.b_g; L.h = ((1 - g*g)*L.h + 2*g*g*u) / (1 + g*g);`
             for (0..d) |i| {
                 const u = self.ug[i];
                 const g = self.ug[d + i] + bg[i];
                 const g2 = g * g;
-                const h_new = (h_l[i] + g2 * u) / (1.0 + g2);
+                const h_new = ((1.0 - g2) * h_l[i] + 2.0 * g2 * u) / (1.0 + g2);
                 h_l[i] = h_new;
                 self.h_q[i] = roundBf16(h_new);
             }

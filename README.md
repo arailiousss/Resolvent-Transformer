@@ -4,18 +4,18 @@ A minimal `7`-line byte-level sequence architecture implemented from scratch in 
 
 ## Architecture (`7` Lines)
 
-Every token is a raw byte (`0..255`). Each layer holds a single `1D` persistent state vector `L.h` (`[D]` floats) updated via the self-bounding $\text{Aff}^+(1, \mathbb{R})$ rational resolvent, with zero-$\gamma$ `RMSNorm`, no `Q/K/V` attention, no `KV` cache, no `MLP/FFN`, and no `exp`/`sigmoid` gates:
+Every token is a raw byte (`0..255`). Each layer holds a single `1D` persistent state vector `L.h` (`[D]` floats) updated via the **1D Householder Resolvent** ($\beta = \frac{2g^2}{1+g^2} \in [0, 2)$, signed eigenvalues $a = \frac{1-g^2}{1+g^2} \in (-1, 1]$, exact unit DC gain $a + b \equiv 1$, and $O(g^2)$ noise deadzone), with zero-$\gamma$ `RMSNorm`, no `Q/K/V` attention, no `KV` cache, no `MLP/FFN`, and no `exp`/`sigmoid` gates:
 
 ```zig
-var x = E[byte];                                       // [D], tied E: [256, D]
+var x = E[byte];                                                 // [D], tied E: [256, D]
 for (layers) |*L| {
-    const x_n = rmsNorm(x);                            // zero-gamma RMSNorm
-    const u, const g_raw = matVecSplit(L.W_in, x_n);   // [D], [D]
-    const g = g_raw + L.b_g;                           // [D]
-    L.h = (L.h + g * g * u) / (1.0 + g * g);           // 1D Living Resolvent
-    x = x + matVec(L.W_out, L.h);                      // [D]
+    const x_n = rmsNorm(x);                                      // zero-gamma RMSNorm
+    const u, const g_raw = matVecSplit(L.W_in, x_n);             // [D], [D]
+    const g = g_raw + L.b_g;                                     // [D]
+    L.h = ((1.0 - g * g) * L.h + 2.0 * g * g * u) / (1.0 + g * g); // 1D Householder Resolvent
+    x = x + matVec(L.W_out, L.h);                                // [D]
 }
-const scores = matVec(E, rmsNorm(x));                  // [256] byte logits
+const scores = matVec(E, rmsNorm(x));                            // [256] byte logits
 ```
 
 Trained online (`B = 1`, `4,096` bytes/step, single indivisible never-resetting `L.h`) with standard Softmax Cross-Entropy and decoupled `AdamW` using width-scaled learning rate `lr = 0.256 / D`.
@@ -30,7 +30,22 @@ All runs below read the exact same `60.827 GB` (`14,850,432` steps) chronologica
 | `D=256, L=4` | `0.85M` | `4 KiB` | `1e-3` | `2.5319` | `2.1510` | `2.0293` | `2.0651` | `1.8893` | `2.1004` | `2.1803` | `2.5011` |
 | **`D=512, L=4`** | **`3.28M`** | **`8 KiB`** | **`5e-4`** | **`2.2928`** | **`1.9501`** | **`1.7904`** | **`1.8925`** | **`1.7207`** | **`1.9162`** | **`1.9085`** | **`2.1443`** |
 
-*(All values in bits-per-byte, lower is better.)*
+*(All values in bits-per-byte, lower is better. Full-run table above used the original positive Backward Euler update $\beta = \frac{g^2}{1+g^2}$. In a matched `100,000`-step `409.6 MB` A/B at `D=512, L=4, lr=5e-4`, upgrading to the 1D Householder Resolvent $\beta = \frac{2g^2}{1+g^2}$ beat Backward Euler on `19/20` checkpoints: Mean `Core4` `3.2337 → 3.1581` (`-0.0756` BPB), Mean `Future-OOD` `3.9603 → 3.8875` (`-0.0728` BPB), with `0` extra parameters.)*
+
+## Mechanistic Probe Profile (`resolvent-probes`)
+
+Evaluated from scratch on RTX 5090 (`4,000–6,000` steps/probe, `AdamW`):
+
+| Probe | Chance | `D=256, L=4` (`0.85M`) | `D=512, L=4` (`3.28M`) |
+|---|---:|---:|---:|
+| **Dyck-3 Nested Brackets** (`L=128` → `512 d≤22` OOD) | `33.3%` | **`99.41%` / `98.23%`** | **`99.30%` / `98.34%`** |
+| **Running Parity `Z₂`** (`L=64` → `256` OOD) | `50.0%` | **`100.0%` / `100.0%`** | **`100.0%` / `87.55%`** |
+| **Selective Copy 16B** (`L=256` → `1024` OOD) | `6.25%` | `22.19%` / `20.24%` | `16.70%` / `16.87%` |
+| **MQAR-24** (`24` KV pairs, `L=160`) | `1.56%` | `9.20%` | `9.33%` |
+| **`S₅` Permutations** (`32` → `96` OOD) | `0.83%` | `4.81%` / `1.71%` | `4.47%` / `1.46%` |
+| **Induction Heads** (`L=128` → `512` OOD) | `1.56%` | `1.56%` / `1.95%` | `2.34%` / `1.17%` |
+
+*(Honest architectural fingerprint: a pure `1D` scalar recurrence excels at hierarchical syntax (`Dyck-3 = 98.34%` OOD) and abelian sign-tracking (`Parity = 100%` OOD), while arbitrary key→value associative binding (`MQAR-24`, `Induction`) and non-abelian group composition (`S₅`) structurally require a `2D` state or attention layer.)*
 
 ## Repository Layout
 
@@ -41,6 +56,7 @@ All runs below read the exact same `60.827 GB` (`14,850,432` steps) chronologica
 - `src/train_main.zig` — Online chronological trainer (`resolvent-train`) with zero-leakage 5-pillar and receding-horizon future-OOD evaluation.
 - `src/talk_main.zig` — Pure-CPU, zero-GPU interactive byte voice (`resolvent-talk`) reading saved `.v6ckpt` files.
 - `src/prove_main.zig` & `src/resolvent_adam_prove_main.zig` — PTX instruction audit, FP64 finite-difference gradient verification, GPU-vs-FP64 parity, bit-exact async/sync & pause/resume proofs.
+- `src/probes_main.zig` — 6-probe mechanistic benchmark suite (`resolvent-probes`: Induction, MQAR ladder, Selective Copy, Parity `Z₂`, `S₅`, Dyck-3).
 - `web_dashboard.py` — Zero-GPU-touch live web trajectory viewer (`http://localhost:8788`).
 
 ## Building
@@ -50,5 +66,7 @@ Requires Zig (`0.17.1+`) and CUDA (`ptxas`, `libcuda.so.1`, `libcublas.so.13` un
 ```bash
 zig build --release=fast
 ./zig-out/bin/resolvent-prove
+./zig-out/bin/resolvent-adam-prove
+./zig-out/bin/resolvent-probes --d 512 --l 4 --lr 1e-3 --steps-mult 5
 ./zig-out/bin/resolvent-talk --ckpt checkpoints/.../latest.v6ckpt
 ```

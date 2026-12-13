@@ -588,8 +588,8 @@ export fn v6_resolvent_fwd_pass1(
                     const g = UG_f32[ug_base + d_usz + @as(usize, d_col)] + bg_col;
                     const g2 = g * g;
                     const inv = rcpExactF32(1.0 + g2);
-                    a_v = inv;
-                    b_v = (g2 * inv) * u;
+                    a_v = (1.0 - g2) * inv;
+                    b_v = (2.0 * g2 * inv) * u;
                 }
             }
             stSharedF32(a_sm, k * 33 + lane, a_v);
@@ -736,8 +736,8 @@ export fn v6_resolvent_fwd_emit(
                     const g = UG_f32[ug_base + d_usz + @as(usize, d_col)] + bg_col;
                     const g2 = g * g;
                     const inv = rcpExactF32(1.0 + g2);
-                    a_v = inv;
-                    b_v = (g2 * inv) * u;
+                    a_v = (1.0 - g2) * inv;
+                    b_v = (2.0 * g2 * inv) * u;
                 }
             }
             stSharedF32(a_sm, k * 33 + lane, a_v);
@@ -769,7 +769,7 @@ export fn v6_resolvent_fwd_emit(
             if (t < C) {
                 const bt: usize = @as(usize, b) * @as(usize, C) + @as(usize, t);
                 const valid = (seq_i16[bt] >= 0);
-                const h_out: f32 = if (valid) ldSharedF32(b_sm, k * 33 + lane) else 0.0;
+                const h_out: f32 = ldSharedF32(b_sm, k * 33 + lane);
                 const h_idx = bt * d_usz + @as(usize, d_col);
                 out_H_f32[h_idx] = h_out;
                 out_H_bf16[h_idx] = if (valid) f32ToBf16Bits(h_out) else 0;
@@ -837,9 +837,11 @@ export fn v6_resolvent_bwd_pass1(
                 const bt: usize = @as(usize, b) * @as(usize, C) + @as(usize, t);
                 if (seq_i16[bt] >= 0) {
                     const g = UG_f32[bt * d2_usz + d_usz + @as(usize, d_col)] + bg_col;
-                    const inv = rcpExactF32(1.0 + g * g);
-                    a_v = inv;
-                    b_v = inv * dH_f32[bt * d_usz + @as(usize, d_col)];
+                    const g2 = g * g;
+                    const inv = rcpExactF32(1.0 + g2);
+                    const a_c = (1.0 - g2) * inv;
+                    a_v = a_c;
+                    b_v = a_c * dH_f32[bt * d_usz + @as(usize, d_col)];
                 }
             }
             stSharedF32(a_sm, k * 33 + lane, a_v);
@@ -926,6 +928,7 @@ export fn v6_resolvent_bwd_emit(
     UG_f32: [*]addrspace(.global) const f32,
     b_g_f32: [*]addrspace(.global) const f32,
     H_f32: [*]addrspace(.global) const f32,
+    h_init_f32: [*]addrspace(.global) const f32,
     dH_f32: [*]addrspace(.global) const f32,
     seq_i16: [*]addrspace(.global) const i16,
     chunk_dh_in_f32: [*]addrspace(.global) const f32,
@@ -975,7 +978,8 @@ export fn v6_resolvent_bwd_emit(
 
         var reg_u: [4]f32 = undefined;
         var reg_g: [4]f32 = undefined;
-        var reg_h: [4]f32 = undefined;
+        var reg_b: [4]f32 = undefined;
+        var reg_hprev: [4]f32 = undefined;
         var reg_dh: [4]f32 = undefined;
         var reg_inv: [4]f32 = undefined;
         var reg_val: [4]bool = undefined;
@@ -994,16 +998,20 @@ export fn v6_resolvent_bwd_emit(
                     const h_idx = bt * d_usz + @as(usize, d_col);
                     const u = UG_f32[ug_base + @as(usize, d_col)];
                     const g = UG_f32[ug_base + d_usz + @as(usize, d_col)] + bg_col;
-                    const h_t = H_f32[h_idx];
+                    const g2 = g * g;
+                    const inv = rcpExactF32(1.0 + g2);
+                    const a_c = (1.0 - g2) * inv;
+                    const b_c = 2.0 * g2 * inv;
+                    const h_prev: f32 = if (t > 0) H_f32[(bt - 1) * d_usz + @as(usize, d_col)] else h_init_f32[@as(usize, b) * d_usz + @as(usize, d_col)];
                     const dhe = dH_f32[h_idx];
-                    const inv = rcpExactF32(1.0 + g * g);
                     reg_u[r] = u;
                     reg_g[r] = g;
-                    reg_h[r] = h_t;
+                    reg_b[r] = b_c;
+                    reg_hprev[r] = h_prev;
                     reg_dh[r] = dhe;
                     reg_inv[r] = inv;
-                    a_v = inv;
-                    b_v = inv * dhe;
+                    a_v = a_c;
+                    b_v = a_c * dhe;
                 }
             }
             reg_val[r] = is_val;
@@ -1041,10 +1049,9 @@ export fn v6_resolvent_bwd_emit(
                 if (reg_val[r]) {
                     const c_in = ldSharedF32(b_sm, k * 33 + lane);
                     const dh = c_in + reg_dh[r];
-                    const g = reg_g[r];
+                    const du = dh * reg_b[r];
                     const inv = reg_inv[r];
-                    const du = dh * ((g * g) * inv);
-                    const dg = dh * (2.0 * g * inv) * (reg_u[r] - reg_h[r]);
+                    const dg = dh * (4.0 * reg_g[r] * inv * inv) * (reg_u[r] - reg_hprev[r]);
                     db_col += dg;
                     out_dUG_bf16[ug_base + @as(usize, d_col)] = f32ToBf16Bits(du);
                     out_dUG_bf16[ug_base + d_usz + @as(usize, d_col)] = f32ToBf16Bits(dg);

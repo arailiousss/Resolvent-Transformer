@@ -118,4 +118,26 @@ pub fn build(b: *std.Build) void {
     run_talk.addPassthruArgs();
     const talk_step = b.step("talk", "Talk directly to a saved .v6ckpt across raw bytes (0 GPU touch)");
     talk_step.dependOn(&run_talk.step);
+
+    // 5. `resolvent-probes`: 6-Probe Mechanistic Expressivity Suite (Induction, MQAR, Selective Copy, Parity, S_5, Dyck-3)
+    const probes_mod = b.createModule(.{
+        .root_source_file = b.path("src/probes_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addCudaDeps(probes_mod, cubin_file, ptx_file);
+
+    const probes_exe = b.addExecutable(.{
+        .name = "resolvent-probes",
+        .root_module = probes_mod,
+    });
+    const install_probes = b.addInstallArtifact(probes_exe, .{});
+    b.getInstallStep().dependOn(&install_probes.step);
+
+    const run_probes = b.addRunArtifact(probes_exe);
+    run_probes.step.dependOn(&install_probes.step);
+    run_probes.addPassthruArgs();
+    const probes_step = b.step("probes", "Run 6-probe mechanistic expressivity benchmark suite on RTX 5090");
+    probes_step.dependOn(&run_probes.step);
 }

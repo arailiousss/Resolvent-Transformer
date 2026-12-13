@@ -8,7 +8,7 @@
 //!     const x_n = rmsNorm(x);                            // [D]
 //!     const u, const g_raw = matVecSplit(L.W_in, x_n);   // [D], [D]
 //!     const g = g_raw + L.b_g;                           // [D]
-//!     L.h = (L.h + g * g * u) / (1.0 + g * g);           // [D] 1D Living Resolvent Neuron
+//!     L.h = ((1.0 - g*g) * L.h + 2.0 * g*g * u) / (1.0 + g*g); // [D] 1D Householder Resolvent Neuron
 //!     x = x + matVec(L.W_out, L.h);                      // [D]
 //! }
 //! const scores = matVec(E, rmsNorm(x));                  // [256]
@@ -269,7 +269,7 @@ pub fn cpuRefForwardBackwardFp64(
             }
         }
 
-        // Line 5: `const g = g_raw + L.b_g; L.h = (L.h + g*g*u) / (1 + g*g);`
+        // Line 5: `const g = g_raw + L.b_g; L.h = ((1 - g*g)*L.h + 2*g*g*u) / (1 + g*g);`
         for (0..b_usz) |b| {
             for (0..c_usz) |t| {
                 const bt = b * c_usz + t;
@@ -280,7 +280,7 @@ pub fn cpuRefForwardBackwardFp64(
                         const g = ug[d_usz + d] + b_g[d];
                         const g2 = g * g;
                         const inv = 1.0 / (1.0 + g2);
-                        const h_new = inv * h_st[b * d_usz + d] + (g2 * inv) * u;
+                        const h_new = ((1.0 - g2) * inv) * h_st[b * d_usz + d] + (2.0 * g2 * inv) * u;
                         h_st[b * d_usz + d] = h_new;
                         H_l[bt * d_usz + d] = h_new;
                     }
@@ -418,7 +418,7 @@ pub fn cpuRefForwardBackwardFp64(
                 }
             }
 
-            // Reverse 1D Resolvent scan
+            // Reverse 1D Householder Resolvent scan
             for (0..b_usz) |b| {
                 for (0..d_usz) |d| {
                     var dh_carry: f64 = 0.0;
@@ -429,13 +429,24 @@ pub fn cpuRefForwardBackwardFp64(
                         if (seq_i16[bt] >= 0) {
                             const u = UG_l[bt * 2 * d_usz + d];
                             const g = UG_l[bt * 2 * d_usz + d_usz + d] + b_g[d];
-                            const h_t = H_l[bt * d_usz + d];
+                            var h_prev: f64 = h_init[(l_rev * b_usz + b) * d_usz + d];
+                            var tp: usize = t_rev;
+                            while (tp > 0) {
+                                tp -= 1;
+                                const bt_p = b * c_usz + tp;
+                                if (seq_i16[bt_p] >= 0) {
+                                    h_prev = H_l[bt_p * d_usz + d];
+                                    break;
+                                }
+                            }
                             const g2 = g * g;
                             const inv = 1.0 / (1.0 + g2);
+                            const a_c = (1.0 - g2) * inv;
+                            const b_c = 2.0 * g2 * inv;
                             const dh = dh_carry + dH[bt * d_usz + d];
-                            const du = dh * (g2 * inv);
-                            const dg = dh * (2.0 * g * inv) * (u - h_t);
-                            dh_carry = dh * inv;
+                            const du = dh * b_c;
+                            const dg = dh * (4.0 * g * inv * inv) * (u - h_prev);
+                            dh_carry = dh * a_c;
                             dUG[bt * 2 * d_usz + d] = du;
                             dUG[bt * 2 * d_usz + d_usz + d] = dg;
                             db_g[d] += dg;
@@ -765,6 +776,35 @@ pub const GpuModelV6 = struct {
         d_loss_nats_out: cu.CUdeviceptr,
         d_dh0_out_opt: ?cu.CUdeviceptr,
     ) void {
+        self.enqueueForwardBackwardGpuEx(
+            eng,
+            seq_i16,
+            tgt_i32,
+            use_pinned_ring,
+            d_batch_h_f32,
+            B,
+            C,
+            do_backward,
+            d_loss_nats_out,
+            d_dh0_out_opt,
+            null,
+        );
+    }
+
+    fn enqueueForwardBackwardGpuEx(
+        self: *const GpuModelV6,
+        eng: *GpuEngineV6,
+        seq_i16: []const i16,
+        tgt_i32: []const i32,
+        use_pinned_ring: bool,
+        d_batch_h_f32: cu.CUdeviceptr,
+        B: u32,
+        C: u32,
+        do_backward: bool,
+        d_loss_nats_out: cu.CUdeviceptr,
+        d_dh0_out_opt: ?cu.CUdeviceptr,
+        d_scores_copy_opt: ?cu.CUdeviceptr,
+    ) void {
         const D = self.layout.D;
         const L = self.layout.L;
         const T: u32 = B * C;
@@ -804,6 +844,11 @@ pub const GpuModelV6 = struct {
         const d_proj_tmp = eng.work_arena.alloc(td_f32_bytes);
         const d_scores_f32 = eng.work_arena.alloc(t_usz * 256 * @sizeOf(f32));
         const d_dScores_bf16 = if (do_backward) eng.work_arena.alloc(t_usz * 256 * @sizeOf(u16)) else 0;
+        const lbd_f32_bytes = l_usz * @as(usize, B) * d_usz * @sizeOf(f32);
+        const d_h_init_all = if (do_backward) eng.work_arena.alloc(lbd_f32_bytes) else 0;
+        if (do_backward) {
+            cu.checkCu(cu.cuMemcpyDtoDAsync_v2(d_h_init_all, d_batch_h_f32, lbd_f32_bytes, eng.stream), "save h_init");
+        }
 
         const chunk_subtiles: u32 = if (C <= 256) 8 else if (C <= 4096) 4 else 8;
         const chunk_toks: u32 = chunk_subtiles * 32;
@@ -971,6 +1016,10 @@ pub const GpuModelV6 = struct {
             d_scores_f32,
             cu.CUDA_R_32F,
         );
+
+        if (d_scores_copy_opt) |d_dst| {
+            cu.checkCu(cu.cuMemcpyDtoDAsync_v2(d_dst, d_scores_f32, t_usz * 256 * @sizeOf(f32), eng.stream), "copy scores_f32");
+        }
 
         // 4. Standard Softmax + Cross-Entropy
         {
@@ -1151,6 +1200,7 @@ pub const GpuModelV6 = struct {
                     var p_ug = d_UG_l;
                     var p_bg = d_bg_l;
                     var p_hf = d_H_f32_l;
+                    var p_hi = d_h_init_all + l_rev * bd_f32_bytes;
                     var p_dh = d_dH_f32;
                     var p_seq = d_seq_i16;
                     var p_cin = d_chunk_in;
@@ -1164,10 +1214,10 @@ pub const GpuModelV6 = struct {
                     var p_use: u32 = if (n_tc > 1) 1 else 0;
                     var p_wdh: u32 = if (n_tc == 1) w_dh0_u32 else 0;
                     var args = [_]*anyopaque{
-                        @ptrCast(&p_ug),  @ptrCast(&p_bg),  @ptrCast(&p_hf),  @ptrCast(&p_dh),
-                        @ptrCast(&p_seq), @ptrCast(&p_cin), @ptrCast(&p_dug), @ptrCast(&p_dbp),
-                        @ptrCast(&p_dh0), @ptrCast(&p_b),   @ptrCast(&p_c),   @ptrCast(&p_d),
-                        @ptrCast(&p_cs),  @ptrCast(&p_use), @ptrCast(&p_wdh),
+                        @ptrCast(&p_ug),  @ptrCast(&p_bg),  @ptrCast(&p_hf),  @ptrCast(&p_hi),
+                        @ptrCast(&p_dh),  @ptrCast(&p_seq), @ptrCast(&p_cin), @ptrCast(&p_dug),
+                        @ptrCast(&p_dbp), @ptrCast(&p_dh0), @ptrCast(&p_b),   @ptrCast(&p_c),
+                        @ptrCast(&p_d),   @ptrCast(&p_cs),  @ptrCast(&p_use), @ptrCast(&p_wdh),
                     };
                     cu.checkCu(cu.cuLaunchKernel(eng.k.resolvent_bwd_emit, n_dtiles, B, n_tc, 256, 1, 1, 0, eng.stream, &args, null), "resolvent_bwd_emit");
                 }
@@ -1290,6 +1340,33 @@ pub const GpuModelV6 = struct {
         const d_loss = eng.work_arena.alloc(t_usz * @sizeOf(f32));
         self.enqueueForwardBackwardGpu(eng, seq_i16, tgt_i32, true, d_batch_h_f32, B, C, do_backward, d_loss, d_dh0_out_opt);
         cu.checkCu(cu.cuMemcpyDtoHAsync_v2(host_loss_nats_out.ptr, d_loss, t_usz * @sizeOf(f32), eng.stream), "download loss_nats");
+        eng.sync();
+    }
+
+    /// Forward-only batch evaluation returning both per-token `loss_nats [B*C]` and full `scores [B*C*256]`
+    /// for exact top-1 argmax accuracy on mechanistic probes.
+    pub fn forwardScoresBatchGpu(
+        self: *const GpuModelV6,
+        eng: *GpuEngineV6,
+        seq_i16: []const i16,
+        tgt_i32: []const i32,
+        d_batch_h_f32: cu.CUdeviceptr,
+        B: u32,
+        C: u32,
+        host_loss_nats_out: []f32,
+        host_scores_out: []f32,
+    ) void {
+        const t_usz: usize = @as(usize, B) * @as(usize, C);
+        std.debug.assert(host_loss_nats_out.len >= t_usz);
+        std.debug.assert(host_scores_out.len >= t_usz * 256);
+        const mark = eng.work_arena.mark();
+        defer eng.work_arena.resetTo(mark);
+
+        const d_loss = eng.work_arena.alloc(t_usz * @sizeOf(f32));
+        const d_scores_copy = eng.work_arena.alloc(t_usz * 256 * @sizeOf(f32));
+        self.enqueueForwardBackwardGpuEx(eng, seq_i16, tgt_i32, true, d_batch_h_f32, B, C, false, d_loss, null, d_scores_copy);
+        cu.checkCu(cu.cuMemcpyDtoHAsync_v2(host_loss_nats_out.ptr, d_loss, t_usz * @sizeOf(f32), eng.stream), "download loss_nats");
+        cu.checkCu(cu.cuMemcpyDtoHAsync_v2(host_scores_out.ptr, d_scores_copy, t_usz * 256 * @sizeOf(f32), eng.stream), "download scores_f32");
         eng.sync();
     }
 
@@ -1754,6 +1831,7 @@ pub const GpuModelV6 = struct {
                     var p_ug = d_UG_l;
                     var p_bg = d_bg_l;
                     var p_hf = d_H_f32_l;
+                    var p_hi = self.d_chan_states_f32 + l_rev * d_usz * @sizeOf(f32);
                     var p_dh = d_dH_f32;
                     var p_seq = d_seq_i16;
                     var p_cin = d_chunk_in;
@@ -1766,7 +1844,7 @@ pub const GpuModelV6 = struct {
                     var p_cs = chunk_subtiles;
                     var p_use: u32 = if (n_tc > 1) 1 else 0;
                     var p_wdh: u32 = 0;
-                    var args = [_]*anyopaque{ @ptrCast(&p_ug), @ptrCast(&p_bg), @ptrCast(&p_hf), @ptrCast(&p_dh), @ptrCast(&p_seq), @ptrCast(&p_cin), @ptrCast(&p_dug), @ptrCast(&p_dbp), @ptrCast(&p_dh0), @ptrCast(&p_b), @ptrCast(&p_c), @ptrCast(&p_d), @ptrCast(&p_cs), @ptrCast(&p_use), @ptrCast(&p_wdh) };
+                    var args = [_]*anyopaque{ @ptrCast(&p_ug), @ptrCast(&p_bg), @ptrCast(&p_hf), @ptrCast(&p_hi), @ptrCast(&p_dh), @ptrCast(&p_seq), @ptrCast(&p_cin), @ptrCast(&p_dug), @ptrCast(&p_dbp), @ptrCast(&p_dh0), @ptrCast(&p_b), @ptrCast(&p_c), @ptrCast(&p_d), @ptrCast(&p_cs), @ptrCast(&p_use), @ptrCast(&p_wdh) };
                     cu.checkCu(cu.cuLaunchKernel(eng.k.resolvent_bwd_emit, n_dtiles, B, n_tc, 256, 1, 1, 0, eng.stream, &args, null), "bwd_em");
                 }
                 {
