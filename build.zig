@@ -46,6 +46,25 @@ pub fn build(b: *std.Build) void {
     assemble_mslot_cubin.addArg("-o");
     const mslot_cubin_file = assemble_mslot_cubin.addOutputFileArg("mslot_sm120a.cubin");
 
+    const emit_pk_ptx = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-obj",
+        "-target",
+        "nvptx64-cuda",
+        "-mcpu",
+        "sm_120a",
+        "-O",
+        "ReleaseFast",
+        "-fno-emit-bin",
+    });
+    emit_pk_ptx.addFileArg(b.path("src/kernels_pk_sm120a.zig"));
+    const pk_ptx_file = emit_pk_ptx.addPrefixedOutputFileArg("-femit-asm=", "pk_sm120a.ptx");
+
+    const assemble_pk_cubin = b.addSystemCommand(&.{ "vendor/cuda/ptxas", "-arch=sm_120a", "-O3" });
+    assemble_pk_cubin.addFileArg(pk_ptx_file);
+    assemble_pk_cubin.addArg("-o");
+    const pk_cubin_file = assemble_pk_cubin.addOutputFileArg("pk_sm120a.cubin");
+
     const addCudaDeps = struct {
         fn apply(mod: *std.Build.Module, cubin: std.Build.LazyPath, ptx: std.Build.LazyPath) void {
             mod.addAnonymousImport("resolvent_sm120a_cubin", .{ .root_source_file = cubin });
@@ -177,4 +196,21 @@ pub fn build(b: *std.Build) void {
     });
     const install_mslot = b.addInstallArtifact(mslot_exe, .{});
     b.getInstallStep().dependOn(&install_mslot.step);
+
+    // 7. `resolvent-pk-prove`: `M = D^2` Product-Key Sparse Householder & Rational Depth-Res FP64 Proof
+    const pk_prove_mod = b.createModule(.{
+        .root_source_file = b.path("src/pk_prove_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addCudaDeps(pk_prove_mod, cubin_file, ptx_file);
+    pk_prove_mod.addAnonymousImport("pk_sm120a_cubin", .{ .root_source_file = pk_cubin_file });
+
+    const pk_prove_exe = b.addExecutable(.{
+        .name = "resolvent-pk-prove",
+        .root_module = pk_prove_mod,
+    });
+    const install_pk_prove = b.addInstallArtifact(pk_prove_exe, .{});
+    b.getInstallStep().dependOn(&install_pk_prove.step);
 }

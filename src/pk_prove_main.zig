@@ -1,0 +1,520 @@
+//! Exact `FP64` Finite-Difference Proof Harness for:
+//! 1. `M = D^2` Product-Key Sparse Householder Resolvent (`src/kernels_pk_sm120a.zig`)
+//! 2. Rational Depth-Wise Residual Routing (`depth_res_fwd` / `depth_res_bwd`)
+//!
+//! Run after GPU is idle: `./zig-out/bin/resolvent-pk-prove`
+
+const std = @import("std");
+const mg = @import("model_gpu.zig");
+const cu = mg.cu;
+
+const pk_cubin = @embedFile("pk_sm120a_cubin");
+const L2_EPS: f64 = 1.0e-6;
+
+const PkKernels = struct {
+    cmod: cu.CUmodule = null,
+    prep_fwd: cu.CUfunction = null,
+    sparse_fwd: cu.CUfunction = null,
+    sparse_bwd: cu.CUfunction = null,
+    sparse_reapply: cu.CUfunction = null,
+    prep_bwd: cu.CUfunction = null,
+    depth_fwd: cu.CUfunction = null,
+    depth_bwd: cu.CUfunction = null,
+
+    fn init() PkKernels {
+        var self = PkKernels{};
+        cu.checkCu(cu.cuModuleLoadData(&self.cmod, pk_cubin.ptr), "load pk cubin");
+        cu.checkCu(cu.cuModuleGetFunction(&self.prep_fwd, self.cmod, "pk_prep_fwd"), "get pk_prep_fwd");
+        cu.checkCu(cu.cuModuleGetFunction(&self.sparse_fwd, self.cmod, "pk_sparse_householder_fwd"), "get pk_sparse_householder_fwd");
+        cu.checkCu(cu.cuModuleGetFunction(&self.sparse_bwd, self.cmod, "pk_sparse_householder_bwd"), "get pk_sparse_householder_bwd");
+        cu.checkCu(cu.cuModuleGetFunction(&self.sparse_reapply, self.cmod, "pk_sparse_reapply_fwd"), "get pk_sparse_reapply_fwd");
+        cu.checkCu(cu.cuModuleGetFunction(&self.prep_bwd, self.cmod, "pk_prep_bwd"), "get pk_prep_bwd");
+        cu.checkCu(cu.cuModuleGetFunction(&self.depth_fwd, self.cmod, "depth_res_fwd"), "get depth_res_fwd");
+        cu.checkCu(cu.cuModuleGetFunction(&self.depth_bwd, self.cmod, "depth_res_bwd"), "get depth_res_bwd");
+        return self;
+    }
+};
+
+fn top8AbsCpu(src: []const f64, out_idx: *[8]usize, out_val: *[8]f64) void {
+    for (0..8) |k| {
+        var best_abs: f64 = -1.0;
+        var best_val: f64 = 0.0;
+        var best_i: usize = 0;
+        for (src, 0..) |v, j| {
+            var used = false;
+            for (0..k) |p| {
+                if (out_idx[p] == j) {
+                    used = true;
+                    break;
+                }
+            }
+            if (!used) {
+                const av = @abs(v);
+                if (av > best_abs) {
+                    best_abs = av;
+                    best_val = v;
+                    best_i = j;
+                }
+            }
+        }
+        out_idx[k] = best_i;
+        out_val[k] = best_val;
+    }
+}
+
+fn pkForwardLossFp64(
+    gpa: std.mem.Allocator,
+    P: []const f64,
+    bg0: f64,
+    dY: []const f64,
+    C: usize,
+    D: usize,
+) !f64 {
+    const M = D * D;
+    const H = try gpa.alloc(f64, M * D);
+    defer gpa.free(H);
+    @memset(H, 0.0);
+
+    var loss: f64 = 0.0;
+    for (0..C) |t| {
+        const pb = t * 6 * D;
+        var a_ir: [8]usize = undefined;
+        var a_ic: [8]usize = undefined;
+        var a_vr: [8]f64 = undefined;
+        var a_vc: [8]f64 = undefined;
+        top8AbsCpu(P[pb + D ..][0..D], &a_ir, &a_vr);
+        top8AbsCpu(P[pb + 2 * D ..][0..D], &a_ic, &a_vc);
+
+        var q_ir: [8]usize = undefined;
+        var q_ic: [8]usize = undefined;
+        var q_vr: [8]f64 = undefined;
+        var q_vc: [8]f64 = undefined;
+        top8AbsCpu(P[pb + 3 * D ..][0..D], &q_ir, &q_vr);
+        top8AbsCpu(P[pb + 4 * D ..][0..D], &q_ic, &q_vc);
+
+        var idx_a: [64]usize = undefined;
+        var wa: [64]f64 = undefined;
+        var asq: f64 = L2_EPS;
+        var idx_q: [64]usize = undefined;
+        var wq: [64]f64 = undefined;
+        var qsq: f64 = L2_EPS;
+        for (0..8) |i| {
+            for (0..8) |j| {
+                const s = i * 8 + j;
+                idx_a[s] = a_ir[i] * D + a_ic[j];
+                wa[s] = a_vr[i] * a_vc[j];
+                asq += wa[s] * wa[s];
+                idx_q[s] = q_ir[i] * D + q_ic[j];
+                wq[s] = q_vr[i] * q_vc[j];
+                qsq += wq[s] * wq[s];
+            }
+        }
+        const ars = 1.0 / @sqrt(asq);
+        const qrs = 1.0 / @sqrt(qsq);
+        for (0..64) |s| {
+            wa[s] *= ars;
+            wq[s] *= qrs;
+        }
+        const g = P[pb + 5 * D] + bg0;
+        const g2 = g * g;
+        const beta = (2.0 * g2) / (1.0 + g2);
+
+        for (0..D) |d| {
+            var k_td: f64 = 0.0;
+            for (0..64) |s| k_td += wa[s] * H[idx_a[s] * D + d];
+            const delta = beta * (P[pb + d] - k_td);
+            for (0..64) |s| H[idx_a[s] * D + d] += wa[s] * delta;
+            var y_td: f64 = 0.0;
+            for (0..64) |s| y_td += wq[s] * H[idx_q[s] * D + d];
+            loss += y_td * dY[t * D + d];
+        }
+    }
+    return loss;
+}
+
+fn depthResLossFp64(B_in: []const f64, w_d: []const f64, dX: []const f64, K: usize, T: usize, D: usize) f64 {
+    const inv_sd = 1.0 / @sqrt(@as(f64, @floatFromInt(D)));
+    var loss: f64 = 0.0;
+    for (0..T) |t| {
+        var s: [16]f64 = undefined;
+        var sum_sq: f64 = L2_EPS;
+        for (0..K) |k| {
+            var acc: f64 = 0.0;
+            const off = (k * T + t) * D;
+            for (0..D) |d| acc += w_d[d] * B_in[off + d];
+            s[k] = acc * inv_sd;
+            sum_sq += s[k] * s[k];
+        }
+        for (0..D) |d| {
+            var mix: f64 = 0.0;
+            for (0..K) |k| {
+                const alpha = (s[k] * s[k]) / sum_sq;
+                mix += alpha * B_in[(k * T + t) * D + d];
+            }
+            loss += mix * dX[t * D + d];
+        }
+    }
+    return loss;
+}
+
+inline fn bf16BitsToF32(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    var eng = mg.GpuEngineV6.init(64 * 1024 * 1024, 256 * 1024 * 1024);
+    defer eng.deinit();
+    const pk = PkKernels.init();
+
+    // 1. Prove `M = D^2` Product-Key Sparse Householder (`D = 32, M = 1024, C = 16`)
+    {
+        const D: u32 = 32;
+        const M: u32 = D * D;
+        const C: u32 = 16;
+        const T: u32 = C;
+        const n_ctas: u32 = D / 8;
+
+        var prng = std.Random.DefaultPrng.init(0x2026_1213);
+        const rng = prng.random();
+
+        const P_f64 = try gpa.alloc(f64, T * 6 * D);
+        defer gpa.free(P_f64);
+        const P_f32 = try gpa.alloc(f32, T * 6 * D);
+        defer gpa.free(P_f32);
+        const dY_f64 = try gpa.alloc(f64, T * D);
+        defer gpa.free(dY_f64);
+        const dY_f32 = try gpa.alloc(f32, T * D);
+        defer gpa.free(dY_f32);
+        for (0..P_f64.len) |i| {
+            const v = rng.floatNorm(f64) * 0.5;
+            P_f32[i] = @floatCast(v);
+            P_f64[i] = @floatCast(P_f32[i]);
+        }
+        for (0..dY_f64.len) |i| {
+            const v = rng.floatNorm(f64) * 0.5;
+            dY_f32[i] = @floatCast(v);
+            dY_f64[i] = @floatCast(dY_f32[i]);
+        }
+        var bg_f32: [D]f32 = @splat(0.0);
+        bg_f32[0] = 0.85;
+        const bg0_f64: f64 = @floatCast(bg_f32[0]);
+
+        const mark = eng.work_arena.mark();
+        defer eng.work_arena.resetTo(mark);
+
+        const d_P = eng.work_arena.alloc(P_f32.len * 4);
+        const d_bg = eng.work_arena.alloc(D * 4);
+        const d_U = eng.work_arena.alloc(T * D * 4);
+        const d_a_ir = eng.work_arena.alloc(T * 8 * 4);
+        const d_a_ic = eng.work_arena.alloc(T * 8 * 4);
+        const d_a_vr = eng.work_arena.alloc(T * 8 * 4);
+        const d_a_vc = eng.work_arena.alloc(T * 8 * 4);
+        const d_idx_a = eng.work_arena.alloc(T * 64 * 4);
+        const d_wa = eng.work_arena.alloc(T * 64 * 4);
+        const d_ars = eng.work_arena.alloc(T * 4);
+        const d_q_ir = eng.work_arena.alloc(T * 8 * 4);
+        const d_q_ic = eng.work_arena.alloc(T * 8 * 4);
+        const d_q_vr = eng.work_arena.alloc(T * 8 * 4);
+        const d_q_vc = eng.work_arena.alloc(T * 8 * 4);
+        const d_idx_q = eng.work_arena.alloc(T * 64 * 4);
+        const d_wq = eng.work_arena.alloc(T * 64 * 4);
+        const d_qrs = eng.work_arena.alloc(T * 4);
+        const d_beta = eng.work_arena.alloc(T * 4);
+        const d_g = eng.work_arena.alloc(T * 4);
+        const d_H = eng.work_arena.alloc(@as(usize, M) * D * 4);
+        const d_dH = eng.work_arena.alloc(@as(usize, M) * D * 4);
+        const d_k = eng.work_arena.alloc(T * D * 4);
+        const d_Y = eng.work_arena.alloc(T * D * 4);
+        const d_Yb = eng.work_arena.alloc(T * D * 2);
+        const d_dY = eng.work_arena.alloc(T * D * 4);
+        const d_dU = eng.work_arena.alloc(T * D * 4);
+        const d_pdwq = eng.work_arena.alloc(T * n_ctas * 64 * 4);
+        const d_pdwa = eng.work_arena.alloc(T * n_ctas * 64 * 4);
+        const d_pdb = eng.work_arena.alloc(T * n_ctas * 4);
+        const d_dPb = eng.work_arena.alloc(T * 6 * D * 2);
+        const d_dg = eng.work_arena.alloc(T * 4);
+
+        cu.checkCu(cu.cuMemcpyHtoD_v2(d_P, P_f32.ptr, P_f32.len * 4), "up P");
+        cu.checkCu(cu.cuMemcpyHtoD_v2(d_bg, &bg_f32[0], D * 4), "up bg");
+        cu.checkCu(cu.cuMemcpyHtoD_v2(d_dY, dY_f32.ptr, dY_f32.len * 4), "up dY");
+        cu.checkCu(cu.cuMemsetD32Async(d_H, 0, M * D, eng.stream), "z H");
+        cu.checkCu(cu.cuMemsetD32Async(d_dH, 0, M * D, eng.stream), "z dH");
+
+        {
+            var pP = d_P;
+            var pbg = d_bg;
+            var pU = d_U;
+            var pair = d_a_ir;
+            var paic = d_a_ic;
+            var pavr = d_a_vr;
+            var pavc = d_a_vc;
+            var pia = d_idx_a;
+            var pwa = d_wa;
+            var pars = d_ars;
+            var pqir = d_q_ir;
+            var pqic = d_q_ic;
+            var pqvr = d_q_vr;
+            var pqvc = d_q_vc;
+            var piq = d_idx_q;
+            var pwq = d_wq;
+            var pqrs = d_qrs;
+            var pbt = d_beta;
+            var pg = d_g;
+            var pT = T;
+            var pD = D;
+            var args = [_]*anyopaque{ @ptrCast(&pP), @ptrCast(&pbg), @ptrCast(&pU), @ptrCast(&pair), @ptrCast(&paic), @ptrCast(&pavr), @ptrCast(&pavc), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&pars), @ptrCast(&pqir), @ptrCast(&pqic), @ptrCast(&pqvr), @ptrCast(&pqvc), @ptrCast(&piq), @ptrCast(&pwq), @ptrCast(&pqrs), @ptrCast(&pbt), @ptrCast(&pg), @ptrCast(&pT), @ptrCast(&pD) };
+            cu.checkCu(cu.cuLaunchKernel(pk.prep_fwd, (T + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "pk_prep_fwd");
+        }
+        {
+            var pU = d_U;
+            var pia = d_idx_a;
+            var pwa = d_wa;
+            var piq = d_idx_q;
+            var pwq = d_wq;
+            var pbt = d_beta;
+            var pH = d_H;
+            var pk_o = d_k;
+            var pY = d_Y;
+            var pYb = d_Yb;
+            var pC = C;
+            var pD = D;
+            var pM = M;
+            var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&piq), @ptrCast(&pwq), @ptrCast(&pbt), @ptrCast(&pH), @ptrCast(&pk_o), @ptrCast(&pY), @ptrCast(&pYb), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM) };
+            cu.checkCu(cu.cuLaunchKernel(pk.sparse_fwd, n_ctas, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_fwd");
+        }
+
+        const H_fwd = try gpa.alloc(f32, M * D);
+        defer gpa.free(H_fwd);
+        const Y_gpu = try gpa.alloc(f32, T * D);
+        defer gpa.free(Y_gpu);
+        cu.checkCu(cu.cuMemcpyDtoH_v2(H_fwd.ptr, d_H, H_fwd.len * 4), "dl H_fwd");
+        cu.checkCu(cu.cuMemcpyDtoH_v2(Y_gpu.ptr, d_Y, Y_gpu.len * 4), "dl Y");
+
+        {
+            var pU = d_U;
+            var pks = d_k;
+            var pia = d_idx_a;
+            var pwa = d_wa;
+            var piq = d_idx_q;
+            var pwq = d_wq;
+            var pbt = d_beta;
+            var pdY = d_dY;
+            var pH = d_H;
+            var pdH = d_dH;
+            var pdU = d_dU;
+            var ppq = d_pdwq;
+            var ppa = d_pdwa;
+            var ppb = d_pdb;
+            var pC = C;
+            var pD = D;
+            var pM = M;
+            var pnc = n_ctas;
+            var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pks), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&piq), @ptrCast(&pwq), @ptrCast(&pbt), @ptrCast(&pdY), @ptrCast(&pH), @ptrCast(&pdH), @ptrCast(&pdU), @ptrCast(&ppq), @ptrCast(&ppa), @ptrCast(&ppb), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM), @ptrCast(&pnc) };
+            cu.checkCu(cu.cuLaunchKernel(pk.sparse_bwd, n_ctas, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_bwd");
+        }
+        {
+            var pU = d_U;
+            var pks = d_k;
+            var pia = d_idx_a;
+            var pwa = d_wa;
+            var pbt = d_beta;
+            var pH = d_H;
+            var pC = C;
+            var pD = D;
+            var pM = M;
+            var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pks), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&pbt), @ptrCast(&pH), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM) };
+            cu.checkCu(cu.cuLaunchKernel(pk.sparse_reapply, n_ctas, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_reapply");
+        }
+        {
+            var pdU = d_dU;
+            var ppq = d_pdwq;
+            var ppa = d_pdwa;
+            var ppb = d_pdb;
+            var pair = d_a_ir;
+            var paic = d_a_ic;
+            var pavr = d_a_vr;
+            var pavc = d_a_vc;
+            var pwa = d_wa;
+            var pars = d_ars;
+            var pqir = d_q_ir;
+            var pqic = d_q_ic;
+            var pqvr = d_q_vr;
+            var pqvc = d_q_vc;
+            var pwq = d_wq;
+            var pqrs = d_qrs;
+            var pg = d_g;
+            var pdPb = d_dPb;
+            var pdg = d_dg;
+            var pT = T;
+            var pD = D;
+            var pnc = n_ctas;
+            var args = [_]*anyopaque{ @ptrCast(&pdU), @ptrCast(&ppq), @ptrCast(&ppa), @ptrCast(&ppb), @ptrCast(&pair), @ptrCast(&paic), @ptrCast(&pavr), @ptrCast(&pavc), @ptrCast(&pwa), @ptrCast(&pars), @ptrCast(&pqir), @ptrCast(&pqic), @ptrCast(&pqvr), @ptrCast(&pqvc), @ptrCast(&pwq), @ptrCast(&pqrs), @ptrCast(&pg), @ptrCast(&pdPb), @ptrCast(&pdg), @ptrCast(&pT), @ptrCast(&pD), @ptrCast(&pnc) };
+            cu.checkCu(cu.cuLaunchKernel(pk.prep_bwd, (T + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "pk_prep_bwd");
+        }
+        eng.sync();
+
+        const H_re = try gpa.alloc(f32, M * D);
+        defer gpa.free(H_re);
+        const dP_bf16 = try gpa.alloc(u16, T * 6 * D);
+        defer gpa.free(dP_bf16);
+        cu.checkCu(cu.cuMemcpyDtoH_v2(H_re.ptr, d_H, H_re.len * 4), "dl H_re");
+        cu.checkCu(cu.cuMemcpyDtoH_v2(dP_bf16.ptr, d_dPb, dP_bf16.len * 2), "dl dP");
+
+        var max_h_diff: f32 = 0.0;
+        for (H_fwd, H_re) |a, b| max_h_diff = @max(max_h_diff, @abs(a - b));
+
+        var loss_gpu: f64 = 0.0;
+        for (Y_gpu, dY_f64) |yv, dyv| loss_gpu += @as(f64, yv) * dyv;
+        const loss_ref = try pkForwardLossFp64(gpa, P_f64, bg0_f64, dY_f64, C, D);
+
+        // Central finite differences on P_f64 (sample 128 non-zero gradient entries)
+        const eps: f64 = 1.0e-5;
+        var dot_g: f64 = 0.0;
+        var n_gpu: f64 = 0.0;
+        var n_fd: f64 = 0.0;
+        var checked: usize = 0;
+        for (0..P_f64.len) |idx| {
+            const g_gpu: f64 = @floatCast(bf16BitsToF32(dP_bf16[idx]));
+            if (@abs(g_gpu) < 1.0e-5 and (idx % 17) != 0) continue;
+            const orig = P_f64[idx];
+            P_f64[idx] = orig + eps;
+            const lp = try pkForwardLossFp64(gpa, P_f64, bg0_f64, dY_f64, C, D);
+            P_f64[idx] = orig - eps;
+            const lm = try pkForwardLossFp64(gpa, P_f64, bg0_f64, dY_f64, C, D);
+            P_f64[idx] = orig;
+            const g_fd = (lp - lm) / (2.0 * eps);
+            dot_g += g_gpu * g_fd;
+            n_gpu += g_gpu * g_gpu;
+            n_fd += g_fd * g_fd;
+            checked += 1;
+            if (checked >= 160) break;
+        }
+        const cos_pk = dot_g / (@sqrt(n_gpu * n_fd) + 1.0e-30);
+        std.debug.print(
+            "[PK M=D^2 PROOF] D={d} M={d} C={d} | Loss(FP64={d:.6}, GPU={d:.6}, diff={e:.2}) | H_reapply_err={e:.2} | cos(GPU_grad, FP64_FD)={d:.6} ({d} checked)\n",
+            .{ D, M, C, loss_ref, loss_gpu, @abs(loss_ref - loss_gpu), max_h_diff, cos_pk, checked },
+        );
+    }
+
+    // 2. Prove Rational Depth-Wise Residual Routing (`K = 4, T = 16, D = 32`)
+    {
+        const K: u32 = 4;
+        const T: u32 = 16;
+        const D: u32 = 32;
+        const inv_sd: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+        var prng = std.Random.DefaultPrng.init(0x2026_9999);
+        const rng = prng.random();
+        const B_f64 = try gpa.alloc(f64, K * T * D);
+        defer gpa.free(B_f64);
+        const B_f32 = try gpa.alloc(f32, K * T * D);
+        defer gpa.free(B_f32);
+        const w_f64 = try gpa.alloc(f64, D);
+        defer gpa.free(w_f64);
+        const w_f32 = try gpa.alloc(f32, D);
+        defer gpa.free(w_f32);
+        const dX_f64 = try gpa.alloc(f64, T * D);
+        defer gpa.free(dX_f64);
+        const dX_f32 = try gpa.alloc(f32, T * D);
+        defer gpa.free(dX_f32);
+
+        for (0..B_f64.len) |i| {
+            B_f32[i] = @floatCast(rng.floatNorm(f64) * 0.5);
+            B_f64[i] = @floatCast(B_f32[i]);
+        }
+        for (0..D) |i| {
+            w_f32[i] = @floatCast(rng.floatNorm(f64) * 0.5);
+            w_f64[i] = @floatCast(w_f32[i]);
+        }
+        for (0..dX_f64.len) |i| {
+            dX_f32[i] = @floatCast(rng.floatNorm(f64) * 0.5);
+            dX_f64[i] = @floatCast(dX_f32[i]);
+        }
+
+        const mark = eng.work_arena.mark();
+        defer eng.work_arena.resetTo(mark);
+
+        const d_B = eng.work_arena.alloc(B_f32.len * 4);
+        const d_w = eng.work_arena.alloc(D * 4);
+        const d_Xm = eng.work_arena.alloc(T * D * 4);
+        const d_s = eng.work_arena.alloc(T * K * 4);
+        const d_al = eng.work_arena.alloc(T * K * 4);
+        const d_dXm = eng.work_arena.alloc(T * D * 4);
+        const d_dB = eng.work_arena.alloc(B_f32.len * 4);
+        const d_dwt = eng.work_arena.alloc(T * D * 4);
+
+        cu.checkCu(cu.cuMemcpyHtoD_v2(d_B, B_f32.ptr, B_f32.len * 4), "up B");
+        cu.checkCu(cu.cuMemcpyHtoD_v2(d_w, w_f32.ptr, D * 4), "up w");
+        cu.checkCu(cu.cuMemcpyHtoD_v2(d_dXm, dX_f32.ptr, dX_f32.len * 4), "up dXm");
+        cu.checkCu(cu.cuMemsetD32Async(d_dB, 0, K * T * D, eng.stream), "z dB");
+
+        {
+            var pB = d_B;
+            var pw = d_w;
+            var pXm = d_Xm;
+            var ps = d_s;
+            var pal = d_al;
+            var pK = K;
+            var pT = T;
+            var pD = D;
+            var pisd = inv_sd;
+            var args = [_]*anyopaque{ @ptrCast(&pB), @ptrCast(&pw), @ptrCast(&pXm), @ptrCast(&ps), @ptrCast(&pal), @ptrCast(&pK), @ptrCast(&pT), @ptrCast(&pD), @ptrCast(&pisd) };
+            cu.checkCu(cu.cuLaunchKernel(pk.depth_fwd, (T + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "depth_fwd");
+        }
+        {
+            var pB = d_B;
+            var pw = d_w;
+            var ps = d_s;
+            var pal = d_al;
+            var pdXm = d_dXm;
+            var pdB = d_dB;
+            var pdwt = d_dwt;
+            var pK = K;
+            var pT = T;
+            var pD = D;
+            var pisd = inv_sd;
+            var args = [_]*anyopaque{ @ptrCast(&pB), @ptrCast(&pw), @ptrCast(&ps), @ptrCast(&pal), @ptrCast(&pdXm), @ptrCast(&pdB), @ptrCast(&pdwt), @ptrCast(&pK), @ptrCast(&pT), @ptrCast(&pD), @ptrCast(&pisd) };
+            cu.checkCu(cu.cuLaunchKernel(pk.depth_bwd, (T + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "depth_bwd");
+        }
+        eng.sync();
+
+        const Xm_gpu = try gpa.alloc(f32, T * D);
+        defer gpa.free(Xm_gpu);
+        const dB_gpu = try gpa.alloc(f32, K * T * D);
+        defer gpa.free(dB_gpu);
+        const dwt_gpu = try gpa.alloc(f32, T * D);
+        defer gpa.free(dwt_gpu);
+        cu.checkCu(cu.cuMemcpyDtoH_v2(Xm_gpu.ptr, d_Xm, Xm_gpu.len * 4), "dl Xm");
+        cu.checkCu(cu.cuMemcpyDtoH_v2(dB_gpu.ptr, d_dB, dB_gpu.len * 4), "dl dB");
+        cu.checkCu(cu.cuMemcpyDtoH_v2(dwt_gpu.ptr, d_dwt, dwt_gpu.len * 4), "dl dwt");
+
+        var loss_gpu: f64 = 0.0;
+        for (Xm_gpu, dX_f64) |xv, dxv| loss_gpu += @as(f64, xv) * dxv;
+        const loss_ref = depthResLossFp64(B_f64, w_f64, dX_f64, K, T, D);
+
+        const eps: f64 = 1.0e-5;
+        var dot_g: f64 = 0.0;
+        var n_gpu: f64 = 0.0;
+        var n_fd: f64 = 0.0;
+        for (0..D) |d| {
+            var gw_gpu: f64 = 0.0;
+            for (0..T) |t| gw_gpu += @floatCast(dwt_gpu[t * D + d]);
+            const orig = w_f64[d];
+            w_f64[d] = orig + eps;
+            const lp = depthResLossFp64(B_f64, w_f64, dX_f64, K, T, D);
+            w_f64[d] = orig - eps;
+            const lm = depthResLossFp64(B_f64, w_f64, dX_f64, K, T, D);
+            w_f64[d] = orig;
+            const gw_fd = (lp - lm) / (2.0 * eps);
+            dot_g += gw_gpu * gw_fd;
+            n_gpu += gw_gpu * gw_gpu;
+            n_fd += gw_fd * gw_fd;
+        }
+        const cos_w = dot_g / (@sqrt(n_gpu * n_fd) + 1.0e-30);
+        std.debug.print(
+            "[DEPTH-RES PROOF] K={d} T={d} D={d} | Loss(FP64={d:.6}, GPU={d:.6}, diff={e:.2}) | cos(GPU_dw, FP64_FD)={d:.6}\n",
+            .{ K, T, D, loss_ref, loss_gpu, @abs(loss_ref - loss_gpu), cos_w },
+        );
+    }
+}

@@ -1203,7 +1203,14 @@ pub fn main(init: std.process.Init) !void {
         const m_lay = mslot.MslotLayout.compute(D, L, alt_m);
         const bytes_per_param_m: usize = if (opt_kind == .resolvent_adam) 14 else 18;
         const perm_m = m_lay.n_total * bytes_per_param_m + m_lay.resolventAdamState().n_floats * 4 + @as(usize, L) * @as(usize, alt_m) * @as(usize, D) * 8 + 64 * 1024 * 1024;
-        const work_m: usize = 1536 * 1024 * 1024;
+        const max_t_m: usize = @max(MAX_LAUNCH_TOKENS, @as(usize, 8192));
+        const nc_m: usize = (max_t_m + 31) / 32;
+        const est_work_m: usize =
+            (@as(usize, L) + 2) * max_t_m * @as(usize, D) * 44 +
+            @as(usize, L) * nc_m * @as(usize, alt_m) * @as(usize, D) * 8 +
+            @as(usize, L) * nc_m * @as(usize, alt_m) * @as(usize, alt_m) * 8 +
+            512 * 1024 * 1024;
+        const work_m: usize = @max(@as(usize, 1536 * 1024 * 1024), est_work_m);
         var eng_m = mg.GpuEngineV6.init(perm_m, work_m);
         defer eng_m.deinit();
         var mod_m = try mslot.MslotModel.initWithOpt(&eng_m, gpa, D, L, alt_m, seed, opt_kind);
