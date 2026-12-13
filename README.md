@@ -110,6 +110,15 @@ Evaluated from scratch on RTX 5090 (`D=256, L=4`, `AdamW`, zero `conv1d`, zero `
 | **Dyck-3 Nested Brackets** (`L=128` → `512, d≤22` OOD) | `33.3%` | **`99.41%` / `98.23%`** | **`98.13%` / `96.72%`** |
 | **Running Parity `Z₂`** (`L=64` → `256` OOD) | `50.0%` | **`100.0%` / `100.0%`** | **`100.0%`** ID |
 
+### Long-Horizon Episodic Memory (`M = D²` Product-Key Sparse Householder)
+
+Replacing a single odd layer with **`M = D²` Product-Key Sparse Householder** (`top-8 × top-8 = 64` active slots out of `D²`, `0` atomics, `0` `H_hist` VRAM via exact algebraic reverse un-update `H_{t-1} = H_t - w_a δ^T`, `FP64` gradient cosine `0.999999`) breaks right through dense `M = 64`'s 64-slot wall on far-horizon recall (`D=128, L=4`):
+
+| Probe | Dense `M=64` | **`PK M=D²` (`16,384` slots)** |
+| :--- | :---: | :---: |
+| **`MQAR-96 @ L=384`** *(past 64-slot wall)* | `71.88%` (`CE 0.7283`) | **`81.18%` (`CE 0.5043`)** |
+| **`Far-MQAR-96 @ L=1024`** *(`~760`-token distractor gap)* | `0.00%` (`CE 4.7065`) | **`75.93%` (`CE 0.6514`, `-4.05` nats)** |
+
 ---
 
 ## 4. Real-Corpus Results (`1962 → 2026` Chronological Stream)
@@ -154,19 +163,21 @@ No bias-correction clock, no LR warmup, and unconditional unit-norm gradient sca
 
 ## 6. Build & Usage
 
-Requires **Zig `0.17.1+`** and **CUDA** (`ptxas`, `libcuda.so.1`, `libcublas.so.13` under `vendor/cuda/` or system paths).
+Requires **Zig `0.17.1+`** and **CUDA** (`ptxas`, `libcuda`, `libcublas` — auto-detected from `vendor/cuda/` or `/usr/local/cuda`). Defaults to Blackwell `sm_120a`; pass `-Darch=sm_89` (RTX 4090) or `-Darch=sm_90` (H100) for other NVIDIA GPUs.
 
 ```bash
-# Build all binaries (compiles Zig -> PTX -> sm_120a cubin)
+# Build all binaries (compiles Zig -> PTX -> cubin; add -Darch=sm_89 or -Darch=sm_90 if not on Blackwell)
 zig build --release=fast
 
-# Run mathematical & determinism proof suites
+# Run mathematical & determinism proof suites (zero external dataset needed)
 ./zig-out/bin/resolvent-prove
 ./zig-out/bin/resolvent-adam-prove
 ./zig-out/bin/resolvent-mslot --alt --proof-only
+./zig-out/bin/resolvent-pk-prove
 
-# Run mechanistic probe suite on Alt (M=1 -> M=64)
+# Run mechanistic probe suite & Far-Horizon MQAR-96 A/B (zero external dataset needed)
 ./zig-out/bin/resolvent-mslot --alt --d 256 --l 4 --m 64 --lr 2e-3 --steps-mult 2
+./zig-out/bin/resolvent-pk-prove --far-mqar
 
 # Train Alt (M=1 -> M=64) with Resolvent Adam
 ./zig-out/bin/resolvent-train \
@@ -187,6 +198,8 @@ zig build --release=fast
 | `build.zig` | Compiles `src/kernels_sm120a.zig` & `src/kernels_mslot_sm120a.zig` to `sm_120a` cubins and builds all binaries |
 | `src/kernels_sm120a.zig` | `1D` Householder corner-turn scans, zero-$\gamma$ `RMSNorm`, fused Softmax-CE, `AdamW`, and `Resolvent Adam` |
 | `src/kernels_mslot_sm120a.zig` | `M`-slot Householder chunked WY prep, `32×32` exact `T⁻¹`, bank-conflict-free `128`-chunk scan, and backward |
+| `src/kernels_pk_sm120a.zig` | `M = D²` Product-Key sparse Householder (`top-8×8`, reversible `0`-`H_hist` bwd) & rational depth-res kernels |
+| `src/pk_prove_main.zig` | `FP64` proof (`cos=0.999999` / `1.000000`) & `MQAR-96` / `Far-MQAR-96 @ L=1024` A/B (`resolvent-pk-prove`) |
 | `src/cuda_sys.zig` | Minimal C-ABI bindings to `libcuda.so.1` and `libcublas.so.13` (including strided batched GEMM) |
 | `src/model_gpu.zig` | `1D` GPU engine, `64`-slot `CUevent`-guarded pinned DMA ring, `FP64` reference, and v1 checkpoints |
 | `src/mslot_model.zig` | `Alt (M=1 → M=64)` GPU engine, `Resolvent Adam` integration, and v2 atomic checkpoints |
