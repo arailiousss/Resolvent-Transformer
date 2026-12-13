@@ -124,6 +124,7 @@ pub fn build(b: *std.Build) void {
     });
     addCudaDeps(train_mod, cubin_file, ptx_file);
     train_mod.addAnonymousImport("mslot_sm120a_cubin", .{ .root_source_file = mslot_cubin_file });
+    train_mod.addAnonymousImport("pk_sm120a_cubin", .{ .root_source_file = pk_cubin_file });
 
     const train_exe = b.addExecutable(.{
         .name = "resolvent-train",
@@ -189,6 +190,7 @@ pub fn build(b: *std.Build) void {
     });
     addCudaDeps(mslot_mod, cubin_file, ptx_file);
     mslot_mod.addAnonymousImport("mslot_sm120a_cubin", .{ .root_source_file = mslot_cubin_file });
+    mslot_mod.addAnonymousImport("pk_sm120a_cubin", .{ .root_source_file = pk_cubin_file });
 
     const mslot_exe = b.addExecutable(.{
         .name = "resolvent-mslot",
@@ -205,6 +207,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     addCudaDeps(pk_prove_mod, cubin_file, ptx_file);
+    pk_prove_mod.addAnonymousImport("mslot_sm120a_cubin", .{ .root_source_file = mslot_cubin_file });
     pk_prove_mod.addAnonymousImport("pk_sm120a_cubin", .{ .root_source_file = pk_cubin_file });
 
     const pk_prove_exe = b.addExecutable(.{

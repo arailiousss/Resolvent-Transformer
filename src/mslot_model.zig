@@ -18,10 +18,12 @@ extern "c" fn fileno(stream: *std.c.FILE) c_int;
 extern "c" fn fsync(fd: c_int) c_int;
 
 pub const mslot_cubin = @embedFile("mslot_sm120a_cubin");
+pub const pk_cubin = @embedFile("pk_sm120a_cubin");
 const C_CHUNK: u32 = 32;
 
 pub const MslotKernels = struct {
     cmod: cu.CUmodule = null,
+    pk_cmod: cu.CUmodule = null,
     prep_fwd: cu.CUfunction = null,
     build_T_inv_and_QA: cu.CUfunction = null,
     scale_sub_f32: cu.CUfunction = null,
@@ -29,6 +31,11 @@ pub const MslotKernels = struct {
     prep_bwd: cu.CUfunction = null,
     sum_add_scalar: cu.CUfunction = null,
     chunk_scan_64: cu.CUfunction = null,
+    pk_prep_fwd: cu.CUfunction = null,
+    pk_sparse_fwd: cu.CUfunction = null,
+    pk_sparse_bwd: cu.CUfunction = null,
+    pk_sparse_reapply: cu.CUfunction = null,
+    pk_prep_bwd: cu.CUfunction = null,
 
     pub fn init() MslotKernels {
         var self = MslotKernels{};
@@ -40,6 +47,12 @@ pub const MslotKernels = struct {
         cu.checkCu(cu.cuModuleGetFunction(&self.prep_bwd, self.cmod, "mslot_prep_bwd"), "get prep_bwd");
         cu.checkCu(cu.cuModuleGetFunction(&self.sum_add_scalar, self.cmod, "mslot_sum_add_scalar"), "get sum_add_scalar");
         cu.checkCu(cu.cuModuleGetFunction(&self.chunk_scan_64, self.cmod, "mslot_chunk_scan_64"), "get chunk_scan_64");
+        cu.checkCu(cu.cuModuleLoadData(&self.pk_cmod, pk_cubin.ptr), "load pk cubin");
+        cu.checkCu(cu.cuModuleGetFunction(&self.pk_prep_fwd, self.pk_cmod, "pk_prep_fwd"), "get pk_prep_fwd");
+        cu.checkCu(cu.cuModuleGetFunction(&self.pk_sparse_fwd, self.pk_cmod, "pk_sparse_householder_fwd"), "get pk_sparse_fwd");
+        cu.checkCu(cu.cuModuleGetFunction(&self.pk_sparse_bwd, self.pk_cmod, "pk_sparse_householder_bwd"), "get pk_sparse_bwd");
+        cu.checkCu(cu.cuModuleGetFunction(&self.pk_sparse_reapply, self.pk_cmod, "pk_sparse_reapply_fwd"), "get pk_sparse_reapply");
+        cu.checkCu(cu.cuModuleGetFunction(&self.pk_prep_bwd, self.pk_cmod, "pk_prep_bwd"), "get pk_prep_bwd");
         return self;
     }
 };
@@ -48,7 +61,8 @@ pub const MslotLayout = struct {
     D: u32,
     L: u32,
     M: u32,
-    P: u32, // max(2*D, D + 2*M + 8)
+    P: u32, // max(2*D, ceil_D(D + 2*M + 8))
+    pk_layer: ?u32 = null, // optional single M=D^2 Product-Key sparse Householder layer
     len_E: usize,
     len_W_in: usize,
     len_W_out: usize,
@@ -59,6 +73,10 @@ pub const MslotLayout = struct {
     n_total: usize,
 
     pub fn compute(D: u32, L: u32, M: u32) MslotLayout {
+        return computeWithPk(D, L, M, null);
+    }
+
+    pub fn computeWithPk(D: u32, L: u32, M: u32, pk_layer: ?u32) MslotLayout {
         const d: usize = D;
         const l: usize = L;
         const P: u32 = @max(2 * D, ((D + 2 * M + 8 + D - 1) / D) * D);
@@ -67,7 +85,12 @@ pub const MslotLayout = struct {
         const len_W_out = d * d;
         const len_b_g = d;
         const base_W_in = len_E;
-        const base_W_out = base_W_in + l * len_W_in;
+        var sum_win: usize = 0;
+        for (0..l) |li| {
+            const rows: usize = if (pk_layer != null and pk_layer.? == li) 6 * d else P;
+            sum_win += rows * d;
+        }
+        const base_W_out = base_W_in + sum_win;
         const n_decay = base_W_out + l * len_W_out;
         const n_total = n_decay + l * len_b_g;
         return .{
@@ -75,6 +98,7 @@ pub const MslotLayout = struct {
             .L = L,
             .M = M,
             .P = P,
+            .pk_layer = pk_layer,
             .len_E = len_E,
             .len_W_in = len_W_in,
             .len_W_out = len_W_out,
@@ -86,14 +110,22 @@ pub const MslotLayout = struct {
         };
     }
 
-    pub inline fn is1d(_: MslotLayout, layer: usize) bool {
-        return (layer & 1) == 0;
+    pub inline fn isPk(self: MslotLayout, layer: usize) bool {
+        return self.pk_layer != null and self.pk_layer.? == layer;
+    }
+    pub inline fn is1d(self: MslotLayout, layer: usize) bool {
+        return !self.isPk(layer) and (layer & 1) == 0;
+    }
+    pub inline fn layerWInRows(self: MslotLayout, layer: usize) u32 {
+        return if (self.isPk(layer)) 6 * self.D else self.P;
     }
     pub inline fn offE(_: MslotLayout) usize {
         return 0;
     }
     pub inline fn offWIn(self: MslotLayout, layer: usize) usize {
-        return self.base_W_in + layer * self.len_W_in;
+        var off = self.base_W_in;
+        for (0..layer) |i| off += @as(usize, self.layerWInRows(i)) * @as(usize, self.D);
+        return off;
     }
     pub inline fn offWOut(self: MslotLayout, layer: usize) usize {
         return self.base_W_out + layer * self.len_W_out;
@@ -105,7 +137,9 @@ pub const MslotLayout = struct {
     pub fn resolventAdamState(self: MslotLayout) mg.ParamLayout.ResolventAdamState {
         const d: usize = self.D;
         const l: usize = self.L;
-        const n_rows = 256 + l * (@as(usize, self.P) + d);
+        var win_rows: usize = 0;
+        for (0..l) |i| win_rows += self.layerWInRows(i);
+        const n_rows = 256 + win_rows + l * d;
         std.debug.assert(n_rows * d == self.n_decay);
         std.debug.assert(((n_rows - 256) % d) == 0);
         const n_mat = 1 + (n_rows - 256) / d;
@@ -135,16 +169,21 @@ pub const MslotModel = struct {
     opt_step: u64 = 0,
 
     pub fn init(eng: *mg.GpuEngineV6, gpa: std.mem.Allocator, D: u32, L: u32, M: u32, seed: u64) !MslotModel {
-        return initWithOpt(eng, gpa, D, L, M, seed, .adamw);
+        return initWithOptAndPk(eng, gpa, D, L, M, seed, .adamw, null);
     }
 
     pub fn initWithOpt(eng: *mg.GpuEngineV6, gpa: std.mem.Allocator, D: u32, L: u32, M: u32, seed: u64, opt_kind: mg.OptKind) !MslotModel {
-        const lay = MslotLayout.compute(D, L, M);
+        return initWithOptAndPk(eng, gpa, D, L, M, seed, opt_kind, null);
+    }
+
+    pub fn initWithOptAndPk(eng: *mg.GpuEngineV6, gpa: std.mem.Allocator, D: u32, L: u32, M: u32, seed: u64, opt_kind: mg.OptKind, pk_layer: ?u32) !MslotModel {
+        const lay = MslotLayout.computeWithPk(D, L, M, pk_layer);
         const mk = MslotKernels.init();
         const v_len: usize = if (opt_kind == .resolvent_adam) lay.resolventAdamState().n_floats else lay.n_total;
 
         const d_W_bf16 = eng.perm_arena.alloc(lay.n_decay * @sizeOf(u16));
-        const state_elems: usize = @as(usize, L) * @as(usize, M) * @as(usize, D);
+        const pk_state_elems: usize = if (pk_layer != null) @as(usize, D) * @as(usize, D) * @as(usize, D) else 0;
+        const state_elems: usize = @as(usize, L) * @as(usize, M) * @as(usize, D) + pk_state_elems;
         const d_live_state_f32 = eng.perm_arena.alloc(state_elems * @sizeOf(f32));
         const d_W_f32 = eng.perm_arena.alloc(lay.n_total * @sizeOf(f32));
         const d_grad_f32 = eng.perm_arena.alloc(lay.n_total * @sizeOf(f32));
@@ -167,11 +206,16 @@ pub const MslotModel = struct {
 
         for (host_w[lay.offE()..][0..lay.len_E]) |*p| p.* = @floatCast(rng.floatNorm(f64) * std_e);
         for (0..L) |l| {
-            const win = host_w[lay.offWIn(l)..][0..lay.len_W_in];
+            const win_len = @as(usize, lay.layerWInRows(l)) * d_usz;
+            const win = host_w[lay.offWIn(l)..][0..win_len];
             @memset(win, 0.0);
             const bg = host_w[lay.offBG(l)..][0..lay.len_b_g];
             @memset(bg, 0.0);
-            if (lay.is1d(l)) {
+            if (lay.isPk(l)) {
+                const rows_active: usize = 5 * d_usz + 1;
+                for (0..rows_active * d_usz) |i| win[i] = @floatCast(rng.floatNorm(f64) * std_u);
+                bg[0] = 1.0;
+            } else if (lay.is1d(l)) {
                 for (0..d_usz) |d| {
                     const frac = @as(f64, @floatFromInt(d)) / denom_d;
                     bg[d] = @floatCast(0.02 * std.math.pow(f64, 100.0, frac));
@@ -223,17 +267,27 @@ pub const MslotModel = struct {
     }
 
     pub inline fn stateFloatsPerBatch(self: *const MslotModel) usize {
-        return @as(usize, self.layout.L) * @as(usize, self.layout.M) * @as(usize, self.layout.D);
+        const base = @as(usize, self.layout.L) * @as(usize, self.layout.M) * @as(usize, self.layout.D);
+        const pk_e: usize = if (self.layout.pk_layer != null) @as(usize, self.layout.D) * @as(usize, self.layout.D) * @as(usize, self.layout.D) else 0;
+        return base + pk_e;
     }
 
     pub fn forkLiveStateToEvalBatchGpu(self: *const MslotModel, eng: *const mg.GpuEngineV6, d_eval_h: cu.CUdeviceptr, B: u32) void {
-        // Layout of `d_eval_h`: `[L, B, M, D]`; `d_live_state_f32`: `[L, M, D]`.
+        // Layout of `d_eval_h`: `[L, B, M, D]` followed by optional PK `[B, D^2, D]`.
         const md_bytes = @as(usize, self.layout.M) * @as(usize, self.layout.D) * @sizeOf(f32);
         for (0..self.layout.L) |l| {
             const src = self.d_live_state_f32 + l * md_bytes;
             for (0..B) |b| {
                 const dst = d_eval_h + (l * @as(usize, B) + b) * md_bytes;
                 cu.checkCu(cu.cuMemcpyDtoDAsync_v2(dst, src, md_bytes, eng.stream), "fork mslot state");
+            }
+        }
+        if (self.layout.pk_layer != null) {
+            const pk_bytes = @as(usize, self.layout.D) * @as(usize, self.layout.D) * @as(usize, self.layout.D) * @sizeOf(f32);
+            const src_pk = self.d_live_state_f32 + @as(usize, self.layout.L) * md_bytes;
+            const dst_pk_base = d_eval_h + @as(usize, self.layout.L) * @as(usize, B) * md_bytes;
+            for (0..B) |b| {
+                cu.checkCu(cu.cuMemcpyDtoDAsync_v2(dst_pk_base + b * pk_bytes, src_pk, pk_bytes, eng.stream), "fork pk state");
             }
         }
     }
@@ -341,6 +395,26 @@ pub const MslotModel = struct {
         const d_scores = eng.work_arena.alloc(t_usz * 256 * @sizeOf(f32));
         const d_dScores = if (do_backward) eng.work_arena.alloc(t_usz * 256 * @sizeOf(u16)) else 0;
 
+        // Optional `M = D^2` Product-Key layer scratch buffers (0 bytes if `pk_layer == null`)
+        const has_pk = (self.layout.pk_layer != null);
+        const pk_M: u32 = D * D;
+        const pk_ctas: u32 = D / 8;
+        const d_pk_P = if (has_pk) eng.work_arena.alloc(t_usz * 6 * d_usz * @sizeOf(f32)) else 0;
+        const d_pk_a_ir = if (has_pk) eng.work_arena.alloc(t_usz * 8 * @sizeOf(u32)) else 0;
+        const d_pk_a_ic = if (has_pk) eng.work_arena.alloc(t_usz * 8 * @sizeOf(u32)) else 0;
+        const d_pk_a_vr = if (has_pk) eng.work_arena.alloc(t_usz * 8 * @sizeOf(f32)) else 0;
+        const d_pk_a_vc = if (has_pk) eng.work_arena.alloc(t_usz * 8 * @sizeOf(f32)) else 0;
+        const d_pk_idx_a = if (has_pk) eng.work_arena.alloc(t_usz * 64 * @sizeOf(u32)) else 0;
+        const d_pk_wa = if (has_pk) eng.work_arena.alloc(t_usz * 64 * @sizeOf(f32)) else 0;
+        const d_pk_q_ir = if (has_pk) eng.work_arena.alloc(t_usz * 8 * @sizeOf(u32)) else 0;
+        const d_pk_q_ic = if (has_pk) eng.work_arena.alloc(t_usz * 8 * @sizeOf(u32)) else 0;
+        const d_pk_q_vr = if (has_pk) eng.work_arena.alloc(t_usz * 8 * @sizeOf(f32)) else 0;
+        const d_pk_q_vc = if (has_pk) eng.work_arena.alloc(t_usz * 8 * @sizeOf(f32)) else 0;
+        const d_pk_idx_q = if (has_pk) eng.work_arena.alloc(t_usz * 64 * @sizeOf(u32)) else 0;
+        const d_pk_wq = if (has_pk) eng.work_arena.alloc(t_usz * 64 * @sizeOf(f32)) else 0;
+        const d_pk_k_saved = if (has_pk) eng.work_arena.alloc(td_f32) else 0;
+        const d_pk_st = if (has_pk) d_batch_state + l_usz * @as(usize, B) * md_bytes else 0;
+
         // 1. Embed + RMSNorm(0)
         {
             var p_e = self.ptrWF32(self.layout.offE());
@@ -362,6 +436,70 @@ pub const MslotModel = struct {
             const d_rstd_next = d_rstd + (l + 1) * t_f32;
             const d_Yb_l = d_Y_bf16 + l * td_bf16;
             const d_st_l = d_batch_state + l * @as(usize, B) * md_bytes;
+
+            if (self.layout.isPk(l)) {
+                const d_U_l = d_U + l * td_f32;
+                const d_beta_l = d_beta + l * t_f32;
+                const d_g_l = d_g + l * t_f32;
+                const d_ars_l = d_a_rs + l * t_f32;
+                const d_qrs_l = d_q_rs + l * t_f32;
+                cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, T, 6 * D, D, 1.0, d_Xn_l, cu.CUDA_R_16BF, self.ptrWBf16(self.layout.offWIn(l)), cu.CUDA_R_16BF, 0.0, d_pk_P, cu.CUDA_R_32F);
+                {
+                    var pP = d_pk_P;
+                    var pbg = self.ptrWF32(self.layout.offBG(l));
+                    var pU = d_U_l;
+                    var pair = d_pk_a_ir;
+                    var paic = d_pk_a_ic;
+                    var pavr = d_pk_a_vr;
+                    var pavc = d_pk_a_vc;
+                    var pia = d_pk_idx_a;
+                    var pwa = d_pk_wa;
+                    var pars = d_ars_l;
+                    var pqir = d_pk_q_ir;
+                    var pqic = d_pk_q_ic;
+                    var pqvr = d_pk_q_vr;
+                    var pqvc = d_pk_q_vc;
+                    var piq = d_pk_idx_q;
+                    var pwq = d_pk_wq;
+                    var pqrs = d_qrs_l;
+                    var pbt = d_beta_l;
+                    var pg = d_g_l;
+                    var pT = T;
+                    var pD = D;
+                    var args = [_]*anyopaque{ @ptrCast(&pP), @ptrCast(&pbg), @ptrCast(&pU), @ptrCast(&pair), @ptrCast(&paic), @ptrCast(&pavr), @ptrCast(&pavc), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&pars), @ptrCast(&pqir), @ptrCast(&pqic), @ptrCast(&pqvr), @ptrCast(&pqvc), @ptrCast(&piq), @ptrCast(&pwq), @ptrCast(&pqrs), @ptrCast(&pbt), @ptrCast(&pg), @ptrCast(&pT), @ptrCast(&pD) };
+                    cu.checkCu(cu.cuLaunchKernel(self.mk.pk_prep_fwd, (T + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "pk_prep_fwd");
+                }
+                {
+                    var pU = d_U_l;
+                    var pia = d_pk_idx_a;
+                    var pwa = d_pk_wa;
+                    var piq = d_pk_idx_q;
+                    var pwq = d_pk_wq;
+                    var pbt = d_beta_l;
+                    var pH = d_pk_st;
+                    var pk_o = d_pk_k_saved;
+                    var pY = d_Y_f32;
+                    var pYb = d_Yb_l;
+                    var pC = C;
+                    var pD = D;
+                    var pM = pk_M;
+                    var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&piq), @ptrCast(&pwq), @ptrCast(&pbt), @ptrCast(&pH), @ptrCast(&pk_o), @ptrCast(&pY), @ptrCast(&pYb), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM) };
+                    cu.checkCu(cu.cuLaunchKernel(self.mk.pk_sparse_fwd, pk_ctas, B, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_fwd");
+                }
+                cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, T, D, D, 1.0, d_Yb_l, cu.CUDA_R_16BF, self.ptrWBf16(self.layout.offWOut(l)), cu.CUDA_R_16BF, 0.0, d_proj, cu.CUDA_R_32F);
+                {
+                    var pxp = d_X_l;
+                    var ppr = d_proj;
+                    var pxn = d_X_next;
+                    var pxnb = d_Xn_next;
+                    var prsn = d_rstd_next;
+                    var pt = T;
+                    var pd = D;
+                    var args = [_]*anyopaque{ @ptrCast(&pxp), @ptrCast(&ppr), @ptrCast(&pxn), @ptrCast(&pxnb), @ptrCast(&prsn), @ptrCast(&pt), @ptrCast(&pd) };
+                    cu.checkCu(cu.cuLaunchKernel(eng.k.residual_add_rms_norm_fwd_bf16, (T + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "pk_res");
+                }
+                continue;
+            }
 
             if (self.layout.is1d(l)) {
                 const d_UG_l = d_UG_1d + l * t_usz * 2 * d_usz * @sizeOf(f32);
@@ -598,6 +736,11 @@ pub const MslotModel = struct {
         const e_chunk: u32 = 128;
         const n_ech: u32 = (T + e_chunk - 1) / e_chunk;
         const d_de_part = eng.work_arena.alloc(@as(usize, n_ech) * 256 * d_usz * @sizeOf(f32));
+        const d_pk_dH = if (has_pk) eng.work_arena.alloc(@as(usize, B) * @as(usize, pk_M) * d_usz * @sizeOf(f32)) else 0;
+        const d_pk_pdwq = if (has_pk) eng.work_arena.alloc(t_usz * @as(usize, pk_ctas) * 64 * @sizeOf(f32)) else 0;
+        const d_pk_pdwa = if (has_pk) eng.work_arena.alloc(t_usz * @as(usize, pk_ctas) * 64 * @sizeOf(f32)) else 0;
+        const d_pk_pdb = if (has_pk) eng.work_arena.alloc(t_usz * @as(usize, pk_ctas) * @sizeOf(f32)) else 0;
+        const d_pk_dP_bf16 = if (has_pk) eng.work_arena.alloc(t_usz * 6 * d_usz * @sizeOf(u16)) else 0;
 
         cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, 256, D, T, 1.0, d_dScores, cu.CUDA_R_16BF, d_Xn_L, cu.CUDA_R_16BF, 1.0, self.ptrGradF32(self.layout.offE()), cu.CUDA_R_32F);
         cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, T, D, 256, 1.0, d_dScores, cu.CUDA_R_16BF, self.ptrWBf16(self.layout.offE()), cu.CUDA_R_16BF, 0.0, d_dXn, cu.CUDA_R_32F);
@@ -625,6 +768,99 @@ pub const MslotModel = struct {
 
             cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, D, D, T, 1.0, d_dX_bf16, cu.CUDA_R_16BF, d_Yb_l, cu.CUDA_R_16BF, 1.0, self.ptrGradF32(self.layout.offWOut(l_rev)), cu.CUDA_R_32F);
             cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, T, D, D, 1.0, d_dX_bf16, cu.CUDA_R_16BF, self.ptrWBf16(self.layout.offWOut(l_rev)), cu.CUDA_R_16BF, 0.0, d_dY, cu.CUDA_R_32F);
+
+            if (self.layout.isPk(l_rev)) {
+                const d_U_l = d_U + l_rev * td_f32;
+                const d_beta_l = d_beta + l_rev * t_f32;
+                const d_g_l = d_g + l_rev * t_f32;
+                const d_ars_l = d_a_rs + l_rev * t_f32;
+                const d_qrs_l = d_q_rs + l_rev * t_f32;
+                cu.checkCu(cu.cuMemsetD32Async(d_pk_dH, 0, @as(usize, B) * @as(usize, pk_M) * d_usz, eng.stream), "z pk_dH");
+                {
+                    var pU = d_U_l;
+                    var pks = d_pk_k_saved;
+                    var pia = d_pk_idx_a;
+                    var pwa = d_pk_wa;
+                    var piq = d_pk_idx_q;
+                    var pwq = d_pk_wq;
+                    var pbt = d_beta_l;
+                    var pdY = d_dY;
+                    var pH = d_pk_st;
+                    var pdH = d_pk_dH;
+                    var pdU = d_dU;
+                    var ppq = d_pk_pdwq;
+                    var ppa = d_pk_pdwa;
+                    var ppb = d_pk_pdb;
+                    var pC = C;
+                    var pD = D;
+                    var pM = pk_M;
+                    var pnc = pk_ctas;
+                    var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pks), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&piq), @ptrCast(&pwq), @ptrCast(&pbt), @ptrCast(&pdY), @ptrCast(&pH), @ptrCast(&pdH), @ptrCast(&pdU), @ptrCast(&ppq), @ptrCast(&ppa), @ptrCast(&ppb), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM), @ptrCast(&pnc) };
+                    cu.checkCu(cu.cuLaunchKernel(self.mk.pk_sparse_bwd, pk_ctas, B, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_bwd");
+                }
+                {
+                    var pU = d_U_l;
+                    var pks = d_pk_k_saved;
+                    var pia = d_pk_idx_a;
+                    var pwa = d_pk_wa;
+                    var pbt = d_beta_l;
+                    var pH = d_pk_st;
+                    var pC = C;
+                    var pD = D;
+                    var pM = pk_M;
+                    var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pks), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&pbt), @ptrCast(&pH), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM) };
+                    cu.checkCu(cu.cuLaunchKernel(self.mk.pk_sparse_reapply, pk_ctas, B, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_reapply");
+                }
+                {
+                    var pdU = d_dU;
+                    var ppq = d_pk_pdwq;
+                    var ppa = d_pk_pdwa;
+                    var ppb = d_pk_pdb;
+                    var pair = d_pk_a_ir;
+                    var paic = d_pk_a_ic;
+                    var pavr = d_pk_a_vr;
+                    var pavc = d_pk_a_vc;
+                    var pwa = d_pk_wa;
+                    var pars = d_ars_l;
+                    var pqir = d_pk_q_ir;
+                    var pqic = d_pk_q_ic;
+                    var pqvr = d_pk_q_vr;
+                    var pqvc = d_pk_q_vc;
+                    var pwq = d_pk_wq;
+                    var pqrs = d_qrs_l;
+                    var pg = d_g_l;
+                    var pdPb = d_pk_dP_bf16;
+                    var pdg = d_dg;
+                    var pT = T;
+                    var pD = D;
+                    var pnc = pk_ctas;
+                    var args = [_]*anyopaque{ @ptrCast(&pdU), @ptrCast(&ppq), @ptrCast(&ppa), @ptrCast(&ppb), @ptrCast(&pair), @ptrCast(&paic), @ptrCast(&pavr), @ptrCast(&pavc), @ptrCast(&pwa), @ptrCast(&pars), @ptrCast(&pqir), @ptrCast(&pqic), @ptrCast(&pqvr), @ptrCast(&pqvc), @ptrCast(&pwq), @ptrCast(&pqrs), @ptrCast(&pg), @ptrCast(&pdPb), @ptrCast(&pdg), @ptrCast(&pT), @ptrCast(&pD), @ptrCast(&pnc) };
+                    cu.checkCu(cu.cuLaunchKernel(self.mk.pk_prep_bwd, (T + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "pk_prep_bwd");
+                }
+                {
+                    var ps = d_dg;
+                    var pd = self.ptrGradF32(self.layout.offBG(l_rev));
+                    var pt = T;
+                    var args = [_]*anyopaque{ @ptrCast(&ps), @ptrCast(&pd), @ptrCast(&pt) };
+                    cu.checkCu(cu.cuLaunchKernel(self.mk.sum_add_scalar, 1, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_sum_db_g");
+                }
+                cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, 6 * D, D, T, 1.0, d_pk_dP_bf16, cu.CUDA_R_16BF, d_Xn_l, cu.CUDA_R_16BF, 1.0, self.ptrGradF32(self.layout.offWIn(l_rev)), cu.CUDA_R_32F);
+                cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, T, D, 6 * D, 1.0, d_pk_dP_bf16, cu.CUDA_R_16BF, self.ptrWBf16(self.layout.offWIn(l_rev)), cu.CUDA_R_16BF, 0.0, d_dXn, cu.CUDA_R_32F);
+                {
+                    var pdxn = d_dXn;
+                    var px = d_X_l;
+                    var prs = d_rstd_l;
+                    var pdx = d_dX;
+                    var pdxb = if (l_rev > 0) d_dX_bf16 else @as(cu.CUdeviceptr, 0);
+                    var pt = T;
+                    var pd = D;
+                    var padd: u32 = 1;
+                    var pebf: u32 = if (l_rev > 0) 1 else 0;
+                    var args = [_]*anyopaque{ @ptrCast(&pdxn), @ptrCast(&px), @ptrCast(&prs), @ptrCast(&pdx), @ptrCast(&pdxb), @ptrCast(&pt), @ptrCast(&pd), @ptrCast(&padd), @ptrCast(&pebf) };
+                    cu.checkCu(cu.cuLaunchKernel(eng.k.rms_norm_bwd_add_f32, (T + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "pk_rms_bwd");
+                }
+                continue;
+            }
 
             if (self.layout.is1d(l_rev)) {
                 const d_UG_l = d_UG_1d + l_rev * t_usz * 2 * d_usz * @sizeOf(f32);

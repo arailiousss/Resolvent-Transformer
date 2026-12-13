@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const mg = @import("model_gpu.zig");
+const mslot = @import("mslot_model.zig");
 const cu = mg.cu;
 
 const pk_cubin = @embedFile("pk_sm120a_cubin");
@@ -161,8 +162,187 @@ inline fn bf16BitsToF32(bits: u16) f32 {
     return @bitCast(@as(u32, bits) << 16);
 }
 
+fn fillMqarBatch(n_pairs: usize, rng: std.Random, seq: []i16, tgt: []i32, B: usize, C: usize) void {
+    const n_keys: usize = if (n_pairs <= 64) 64 else 120;
+    const val_base: u8 = @intCast(n_keys + 1);
+    var keys_pool: [128]u8 = undefined;
+    var pos_pool: [2048]usize = undefined;
+    var q_order: [128]usize = undefined;
+    for (0..B) |bi| {
+        const s = seq[bi * C ..][0..C];
+        const y = tgt[bi * C ..][0..C];
+        @memset(s, 0);
+        @memset(y, -1);
+        for (0..n_keys) |i| keys_pool[i] = @intCast(i + 1);
+        rng.shuffle(u8, keys_pool[0..n_keys]);
+        var vals: [128]u8 = undefined;
+        for (0..n_pairs) |pi| {
+            vals[pi] = val_base + rng.uintLessThan(u8, @intCast(n_keys));
+            s[2 * pi] = keys_pool[pi];
+            s[2 * pi + 1] = vals[pi];
+            q_order[pi] = pi;
+        }
+        const q_lo = if (C >= 1024) C - n_pairs - 64 else 2 * n_pairs + 8;
+        const n_avail = (C - 1) - q_lo;
+        for (0..n_avail) |i| pos_pool[i] = q_lo + i;
+        rng.shuffle(usize, pos_pool[0..n_avail]);
+        const chosen = pos_pool[0..n_pairs];
+        std.mem.sort(usize, chosen, {}, std.sort.asc(usize));
+        rng.shuffle(usize, q_order[0..n_pairs]);
+        for (0..n_pairs) |qi| {
+            const p_idx = q_order[qi];
+            s[chosen[qi]] = keys_pool[p_idx];
+            y[chosen[qi]] = vals[p_idx];
+        }
+    }
+}
+
+fn runMqarModel(
+    gpa: std.mem.Allocator,
+    D: u32,
+    L: u32,
+    M: u32,
+    pk_layer: ?u32,
+    n_pairs: usize,
+    C: u32,
+    B: u32,
+    steps: usize,
+    lr: f32,
+) !f64 {
+    const lay = mslot.MslotLayout.computeWithPk(D, L, M, pk_layer);
+    const pk_st_b: usize = if (pk_layer != null) @as(usize, D) * @as(usize, D) * @as(usize, D) * 4 else 0;
+    const perm_b = lay.n_total * 20 + @as(usize, L) * @as(usize, M) * @as(usize, D) * 8 + pk_st_b + 64 * 1024 * 1024;
+    const work_b = 1024 * 1024 * 1024 + pk_st_b * @as(usize, B) * 3;
+    var eng = mg.GpuEngineV6.init(perm_b, work_b);
+    defer eng.deinit();
+    var mod = try mslot.MslotModel.initWithOptAndPk(&eng, gpa, D, L, M, 0x2026_5555, .adamw, pk_layer);
+
+    const T: usize = @as(usize, B) * @as(usize, C);
+    const seq = try gpa.alloc(i16, T);
+    defer gpa.free(seq);
+    const tgt = try gpa.alloc(i32, T);
+    defer gpa.free(tgt);
+    const loss_h = try gpa.alloc(f32, T);
+    defer gpa.free(loss_h);
+
+    const st_bytes = mod.stateFloatsPerBatch() * @as(usize, B) * @sizeOf(f32);
+    const d_st = eng.work_arena.alloc(st_bytes);
+    const d_loss = eng.work_arena.alloc(T * @sizeOf(f32));
+
+    var prng = std.Random.DefaultPrng.init(2000 + n_pairs);
+    const rng = prng.random();
+    const n_tot: u32 = @intCast(mod.layout.n_total);
+    const n_dec: u32 = @intCast(mod.layout.n_decay);
+    const n_blk: u32 = @min(@as(u32, 256), (n_tot + 255) / 256);
+
+    for (0..steps) |st| {
+        fillMqarBatch(n_pairs, rng, seq, tgt, B, C);
+        var n_val: usize = 0;
+        for (tgt) |y| {
+            if (y >= 0) n_val += 1;
+        }
+        cu.checkCu(cu.cuMemsetD32Async(d_st, 0, st_bytes / 4, eng.stream), "z st");
+        cu.checkCu(cu.cuMemsetD32Async(mod.d_grad_f32, 0, mod.layout.n_total, eng.stream), "z g");
+        mod.enqueueForwardBackward(&eng, seq, tgt, d_st, B, C, true, d_loss);
+        mod.opt_step += 1;
+        const inv_toks: f32 = 1.0 / @as(f32, @floatFromInt(@max(@as(usize, 1), n_val)));
+        {
+            var pg = mod.d_grad_f32;
+            var psq = mod.d_partial_sq;
+            var pnt = n_tot;
+            var pinv = inv_toks;
+            var args = [_]*anyopaque{ @ptrCast(&pg), @ptrCast(&psq), @ptrCast(&pnt), @ptrCast(&pinv) };
+            cu.checkCu(cu.cuLaunchKernel(eng.k.grad_norm_partial_sq, n_blk, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "gn");
+        }
+        {
+            var psq = mod.d_partial_sq;
+            var pls = d_loss;
+            var psn = mod.d_scale_norm;
+            var pnb = n_blk;
+            var plt: u32 = @intCast(T);
+            var pinv = inv_toks;
+            var pmgn: f32 = 1.0;
+            var args = [_]*anyopaque{ @ptrCast(&psq), @ptrCast(&pls), @ptrCast(&psn), @ptrCast(&pnb), @ptrCast(&plt), @ptrCast(&pinv), @ptrCast(&pmgn) };
+            cu.checkCu(cu.cuLaunchKernel(eng.k.finalize_grad_clip, 1, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "gc");
+        }
+        const sf: f64 = @floatFromInt(mod.opt_step);
+        const ibc1: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, 0.9, sf)));
+        const ibc2: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, 0.999, sf)));
+        const wf: f32 = @min(@as(f32, 1.0), @as(f32, @floatFromInt(st + 1)) / 50.0);
+        {
+            var pwf = mod.d_W_f32;
+            var pwb = mod.d_W_bf16;
+            var pg = mod.d_grad_f32;
+            var pm = mod.d_m_f32;
+            var pv = mod.d_v_f32;
+            var psn = mod.d_scale_norm;
+            var pnd = n_dec;
+            var pnt = n_tot;
+            var plr = lr * wf;
+            var pb1: f32 = 0.9;
+            var pb2: f32 = 0.999;
+            var pib1 = ibc1;
+            var pib2 = ibc2;
+            var peps: f32 = 1.0e-8;
+            var pwd: f32 = 0.01;
+            var args = [_]*anyopaque{ @ptrCast(&pwf), @ptrCast(&pwb), @ptrCast(&pg), @ptrCast(&pm), @ptrCast(&pv), @ptrCast(&psn), @ptrCast(&pnd), @ptrCast(&pnt), @ptrCast(&plr), @ptrCast(&pb1), @ptrCast(&pb2), @ptrCast(&pib1), @ptrCast(&pib2), @ptrCast(&peps), @ptrCast(&pwd) };
+            cu.checkCu(cu.cuLaunchKernel(eng.k.adamw_step_unified, (n_tot + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "aw");
+        }
+    }
+
+    // Eval over 8 batches (loss < ln(2) => top-1 exact match proxy, plus exact mean CE)
+    var erng_impl = std.Random.DefaultPrng.init(9999 + n_pairs);
+    const erng = erng_impl.random();
+    var tot_loss: f64 = 0.0;
+    var tot_hit: usize = 0;
+    var tot_n: usize = 0;
+    for (0..8) |_| {
+        fillMqarBatch(n_pairs, erng, seq, tgt, B, C);
+        cu.checkCu(cu.cuMemsetD32Async(d_st, 0, st_bytes / 4, eng.stream), "z est");
+        mod.forwardBackwardBatchGpu(&eng, seq, tgt, d_st, B, C, false, loss_h, null);
+        for (tgt, loss_h) |y, lv| {
+            if (y >= 0) {
+                tot_loss += @floatCast(lv);
+                if (lv < 0.693147) tot_hit += 1; // p(target) > 0.5 => guaranteed argmax hit!
+                tot_n += 1;
+            }
+        }
+    }
+    const acc = 100.0 * @as(f64, @floatFromInt(tot_hit)) / @as(f64, @floatFromInt(@max(@as(usize, 1), tot_n)));
+    std.debug.print("  [MQAR-{d:3} | {s:14}] mean_CE={d:.4} | guaranteed_top1>={d:6.2}%\n", .{
+        n_pairs,
+        if (pk_layer != null) "PK M=D^2(16k)" else "Dense M=64",
+        tot_loss / @as(f64, @floatFromInt(@max(@as(usize, 1), tot_n))),
+        acc,
+    });
+    return acc;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
+    var mqar_ab = false;
+    var far_mqar = false;
+    var args_it = try init.minimal.args.iterateAllocator(gpa);
+    defer args_it.deinit();
+    _ = args_it.next();
+    while (args_it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--mqar-ab")) mqar_ab = true;
+        if (std.mem.eql(u8, arg, "--far-mqar")) far_mqar = true;
+    }
+    if (far_mqar) {
+        std.debug.print("=== FAR-HORIZON MQAR-96 @ L=1024 (~760 distractor gap, D=128, L=4, B=8, 1600 steps) ===\n", .{});
+        _ = try runMqarModel(gpa, 128, 4, 64, null, 96, 1024, 8, 1600, 2e-3);
+        _ = try runMqarModel(gpa, 128, 4, 64, 3, 96, 1024, 8, 1600, 2e-3);
+        return;
+    }
+    if (mqar_ab) {
+        std.debug.print("=== MQAR CAPACITY A/B (D=128, L=4, B=8, lr=2e-3, 1200 steps) ===\n", .{});
+        _ = try runMqarModel(gpa, 128, 4, 64, null, 24, 160, 8, 1200, 2e-3);
+        _ = try runMqarModel(gpa, 128, 4, 64, 3, 24, 160, 8, 1200, 2e-3);
+        _ = try runMqarModel(gpa, 128, 4, 64, null, 96, 384, 8, 1600, 2e-3);
+        _ = try runMqarModel(gpa, 128, 4, 64, 3, 96, 384, 8, 1600, 2e-3);
+        return;
+    }
     var eng = mg.GpuEngineV6.init(64 * 1024 * 1024, 256 * 1024 * 1024);
     defer eng.deinit();
     const pk = PkKernels.init();

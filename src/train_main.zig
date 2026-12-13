@@ -828,9 +828,10 @@ const RecedingHorizonOodRuler = struct {
         var sum_near5: f64 = 0.0;
         var sum_dec: [NUM_OOD_DECADES]f64 = @splat(0.0);
 
+        const eval_batch_cap: usize = if (model.stateFloatsPerBatch() > 4 * 1024 * 1024) 4 else MAX_EVAL_BATCH;
         var base: usize = 0;
-        while (base < n_active) : (base += MAX_EVAL_BATCH) {
-            const b_cur: usize = @min(MAX_EVAL_BATCH, n_active - base);
+        while (base < n_active) : (base += eval_batch_cap) {
+            const b_cur: usize = @min(eval_batch_cap, n_active - base);
             const b_u32: u32 = @intCast(b_cur);
             const t_cur = b_cur * C;
 
@@ -1112,6 +1113,7 @@ pub fn main(init: std.process.Init) !void {
     var max_steps: u64 = 0;
     var max_wall_secs: f64 = 0.0;
     var alt_m: u32 = 0;
+    var pk_layer: ?u32 = null;
 
     var args_it = try init.minimal.args.iterateAllocator(gpa);
     defer args_it.deinit();
@@ -1179,6 +1181,8 @@ pub fn main(init: std.process.Init) !void {
             max_wall_secs = try std.fmt.parseFloat(f64, args_it.next() orelse return error.MissingArg);
         } else if (std.mem.eql(u8, arg, "--alt-m")) {
             alt_m = try std.fmt.parseInt(u32, args_it.next() orelse return error.MissingArg, 10);
+        } else if (std.mem.eql(u8, arg, "--pk-layer")) {
+            pk_layer = try std.fmt.parseInt(u32, args_it.next() orelse return error.MissingArg, 10);
         } else {
             std.debug.print("Unknown argument: {s}\n", .{arg});
             return error.UnknownArg;
@@ -1200,20 +1204,22 @@ pub fn main(init: std.process.Init) !void {
     defer eval_mm.deinit();
 
     if (alt_m > 0) {
-        const m_lay = mslot.MslotLayout.compute(D, L, alt_m);
+        const m_lay = mslot.MslotLayout.computeWithPk(D, L, alt_m, pk_layer);
         const bytes_per_param_m: usize = if (opt_kind == .resolvent_adam) 14 else 18;
-        const perm_m = m_lay.n_total * bytes_per_param_m + m_lay.resolventAdamState().n_floats * 4 + @as(usize, L) * @as(usize, alt_m) * @as(usize, D) * 8 + 64 * 1024 * 1024;
+        const pk_st_bytes: usize = if (pk_layer != null) @as(usize, D) * @as(usize, D) * @as(usize, D) * 4 else 0;
+        const perm_m = m_lay.n_total * bytes_per_param_m + m_lay.resolventAdamState().n_floats * 4 + @as(usize, L) * @as(usize, alt_m) * @as(usize, D) * 8 + pk_st_bytes + 64 * 1024 * 1024;
         const max_t_m: usize = @max(MAX_LAUNCH_TOKENS, @as(usize, 8192));
         const nc_m: usize = (max_t_m + 31) / 32;
         const est_work_m: usize =
             (@as(usize, L) + 2) * max_t_m * @as(usize, D) * 44 +
             @as(usize, L) * nc_m * @as(usize, alt_m) * @as(usize, D) * 8 +
             @as(usize, L) * nc_m * @as(usize, alt_m) * @as(usize, alt_m) * 8 +
+            pk_st_bytes * 7 +
             512 * 1024 * 1024;
         const work_m: usize = @max(@as(usize, 1536 * 1024 * 1024), est_work_m);
         var eng_m = mg.GpuEngineV6.init(perm_m, work_m);
         defer eng_m.deinit();
-        var mod_m = try mslot.MslotModel.initWithOpt(&eng_m, gpa, D, L, alt_m, seed, opt_kind);
+        var mod_m = try mslot.MslotModel.initWithOptAndPk(&eng_m, gpa, D, L, alt_m, seed, opt_kind, pk_layer);
         const perm_mib_m = @as(f64, @floatFromInt(eng_m.perm_arena.offset)) / (1024.0 * 1024.0);
         const pinned_mib_m = @as(f64, @floatFromInt(eng_m.pinPersistentInL2())) / (1024.0 * 1024.0);
 
