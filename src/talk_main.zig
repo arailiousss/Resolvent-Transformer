@@ -97,9 +97,9 @@ const LivingEntityCpu = struct {
             return error.CkptReadWeightsFailed;
         }
 
-        // Skip `m_f32 [n_total]` and `v_f32 [n_total]` to land directly on `chan_states_f32 [0 .. L*D]`:
-        const skip_bytes: c_long = @intCast(2 * n_total * @sizeOf(f32));
-        if (fseek(fp, skip_bytes, 1) != 0) return error.CkptSeekStatesFailed;
+        // Seek from EOF to `chan_states_f32 [0 .. L*D]` (handles both dense-v AdamW and compact-v Occam checkpoints):
+        const tail_bytes: c_long = -@as(c_long, @intCast(l * d * @sizeOf(f32)));
+        if (fseek(fp, tail_bytes, 2) != 0) return error.CkptSeekStatesFailed;
 
         const h = try gpa.alloc(f32, l * d);
         errdefer gpa.free(h);

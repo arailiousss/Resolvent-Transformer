@@ -1,27 +1,27 @@
-//! Occam Optimizer Proof Suite (`src/occam_prove_main.zig` -> `zig-out/bin/resolvent-occam-prove`).
+//! Resolvent Adam Proof Suite (`src/resolvent_adam_prove_main.zig` -> `zig-out/bin/resolvent-adam-prove`).
 //!
 //! Verifies, without touching any live run or checkpoint:
-//!   O1. GPU kernels vs IEEE-FP64 CPU reference of the exact same equations (`W, M, r, c, vb`), incl. a dormant-row wakeup.
-//!   O2. Per-synapse bound: every applied step satisfies `|step| < 1` (no global clip, no warmup, no bias-correction clock).
-//!   O3. Scalar dormant-wakeup response: AdamW vs Occam (CPU, exact recurrences).
-//!   O4. GPU overfit convergence, AdamW vs Occam from the same seed.
-//!   O5. Bit-exact determinism (two identical runs) + bit-exact pause/resume through `.v6ckpt`.
-//!   O6. Optimizer-only wall time per step at D=512 L=4, AdamW vs Occam.
+//!   R1. GPU kernels vs IEEE-FP64 CPU reference of the exact same equations (`W, M, r, c, vb`), incl. a dormant-row wakeup.
+//!   R2. Per-synapse bound: every applied step satisfies `|step| < 1` (no global clip, no warmup, no bias-correction clock).
+//!   R3. Scalar dormant-wakeup response: AdamW vs Resolvent Adam (CPU, exact recurrences).
+//!   R4. GPU overfit convergence, AdamW vs Resolvent Adam from the same seed.
+//!   R5. Bit-exact determinism (two identical runs) + bit-exact pause/resume through compact `.v6ckpt`.
+//!   R6. Memory footprint (L2 residency) and optimizer-only wall time per step at D=512 L=8, AdamW vs Resolvent Adam.
 
 const std = @import("std");
 const mg = @import("model_gpu.zig");
 const cu = mg.cu;
 
-const OccamRef = struct {
+const ResolventAdamRef = struct {
     W: []f64,
     M: []f64,
     r: []f64,
     c: []f64,
     vb: []f64,
 
-    fn init(gpa: std.mem.Allocator, layout: mg.ParamLayout, w0: []const f32) !OccamRef {
-        const st = layout.occamState();
-        const self = OccamRef{
+    fn init(gpa: std.mem.Allocator, layout: mg.ParamLayout, w0: []const f32) !ResolventAdamRef {
+        const st = layout.resolventAdamState();
+        const self = ResolventAdamRef{
             .W = try gpa.alloc(f64, layout.n_total),
             .M = try gpa.alloc(f64, layout.n_total),
             .r = try gpa.alloc(f64, st.n_rows),
@@ -36,7 +36,7 @@ const OccamRef = struct {
         return self;
     }
 
-    fn deinit(self: *OccamRef, gpa: std.mem.Allocator) void {
+    fn deinit(self: *ResolventAdamRef, gpa: std.mem.Allocator) void {
         gpa.free(self.W);
         gpa.free(self.M);
         gpa.free(self.r);
@@ -44,9 +44,9 @@ const OccamRef = struct {
         gpa.free(self.vb);
     }
 
-    /// Exact FP64 transcription of the 7-line Occam optimizer.
-    fn step(self: *OccamRef, layout: mg.ParamLayout, G: []const f32, lr: f64, b1: f64, b2: f64, eps: f64, wd: f64) f64 {
-        const st = layout.occamState();
+    /// Exact FP64 transcription of Resolvent Adam.
+    fn step(self: *ResolventAdamRef, layout: mg.ParamLayout, G: []const f32, lr: f64, b1: f64, b2: f64, eps: f64, wd: f64) f64 {
+        const st = layout.resolventAdamState();
         const d: usize = layout.D;
         const s0 = eps * eps;
         for (0..st.n_rows) |i| {
@@ -73,7 +73,7 @@ const OccamRef = struct {
                 self.c[ci] = b2 * self.c[ci] + (1.0 - b2) * (acc / @as(f64, @floatFromInt(nr)));
                 csum += self.c[ci];
             }
-            inv_mean[k] = 1.0 / (csum / @as(f64, @floatFromInt(d)) + s0);
+            inv_mean[k] = 1.0 / (csum / @as(f64, @floatFromInt(d)) + 1.0e-30);
         }
         var max_step: f64 = 0.0;
         for (0..layout.n_total) |idx| {
@@ -126,7 +126,7 @@ pub fn main() !void {
     const gpa = gpa_impl.allocator();
 
     std.debug.print("================================================================================\n", .{});
-    std.debug.print("  Resolvent Transformer — Occam Optimizer Proof Suite (rank-1 v + bounded 1D resolvent step)\n", .{});
+    std.debug.print("  Resolvent Transformer — Resolvent Adam Proof Suite (rank-1 v + bounded 1D resolvent step)\n", .{});
     std.debug.print("================================================================================\n", .{});
 
     const ptx = mg.sm120a_ptx;
@@ -141,16 +141,15 @@ pub fn main() !void {
     {
         const D: u32 = 64;
         const L: u32 = 2;
-        var model = try mg.GpuModelV6.initSeedOnGpu(&eng, gpa, D, L, 1, 0x0CCA_0001);
-        model.opt_kind = .occam;
+        var model = try mg.GpuModelV6.initSeedOnGpuWithOpt(&eng, gpa, D, L, 1, 0x0CCA_0001, .resolvent_adam);
         const layout = model.layout;
-        const st = layout.occamState();
+        const st = layout.resolventAdamState();
         const d: usize = D;
 
         const w0 = try gpa.alloc(f32, layout.n_total);
         defer gpa.free(w0);
         cu.checkCu(cu.cuMemcpyDtoH_v2(w0.ptr, model.d_W_f32, layout.n_total * @sizeOf(f32)), "read W0");
-        var ref = try OccamRef.init(gpa, layout, w0);
+        var ref = try ResolventAdamRef.init(gpa, layout, w0);
         defer ref.deinit(gpa);
 
         const G = try gpa.alloc(f32, layout.n_total);
@@ -161,7 +160,7 @@ pub fn main() !void {
         defer gpa.free(w_gpu);
         const m_gpu = try gpa.alloc(f32, layout.n_total);
         defer gpa.free(m_gpu);
-        const v_gpu = try gpa.alloc(f32, layout.n_total);
+        const v_gpu = try gpa.alloc(f32, model.v_len);
         defer gpa.free(v_gpu);
 
         var prng = std.Random.DefaultPrng.init(0x0CCA_5EED);
@@ -200,15 +199,15 @@ pub fn main() !void {
                 }
                 G[idx] = @floatCast(g);
             }
-            cu.checkCu(cu.cuMemcpyDtoH_v2(w_prev.ptr, model.d_W_f32, layout.n_total * @sizeOf(f32)), "read W prev");
-            cu.checkCu(cu.cuMemcpyHtoD_v2(model.d_grad_f32, G.ptr, layout.n_total * @sizeOf(f32)), "upload G");
+            cu.checkCu(cu.cuMemcpyDtoHAsync_v2(w_prev.ptr, model.d_W_f32, layout.n_total * @sizeOf(f32), eng.stream), "read W prev");
+            cu.checkCu(cu.cuMemcpyHtoDAsync_v2(model.d_grad_f32, G.ptr, layout.n_total * @sizeOf(f32), eng.stream), "upload G");
             _ = model.stepAdamWGpu(&eng, 1, lr, b1, b2, eps, wd, 0.0); // valid_tokens = 1 -> scale = 1, clip off
             const ref_max = ref.step(layout, G, lr, b1, b2, eps, wd);
             worst_step_ref = @max(worst_step_ref, ref_max);
 
             cu.checkCu(cu.cuMemcpyDtoH_v2(w_gpu.ptr, model.d_W_f32, layout.n_total * @sizeOf(f32)), "read W");
             cu.checkCu(cu.cuMemcpyDtoH_v2(m_gpu.ptr, model.d_m_f32, layout.n_total * @sizeOf(f32)), "read M");
-            cu.checkCu(cu.cuMemcpyDtoH_v2(v_gpu.ptr, model.d_v_f32, layout.n_total * @sizeOf(f32)), "read v");
+            cu.checkCu(cu.cuMemcpyDtoH_v2(v_gpu.ptr, model.d_v_f32, model.v_len * @sizeOf(f32)), "read v");
 
             // O2: recover the applied step from W and check |step| < 1 on every synapse.
             for (0..layout.n_total) |idx| {
@@ -228,12 +227,21 @@ pub fn main() !void {
             "[O1 | GPU vs FP64, D=64 L=2, 8 steps, dormant rows wake 300x at step 7] maxRelErr: W={e:.2} M(norm)={e:.2} r={e:.2} c={e:.2} vb={e:.2}\n",
             .{ worst_w, worst_m, worst_r, worst_c, worst_vb },
         );
+        if (worst_r > 1.0e-4) {
+            for (0..st.n_rows) |i| {
+                const e = @abs(ref.r[i] - @as(f64, v_gpu[st.off_r + i])) / @max(@abs(ref.r[i]), 1.0e-12);
+                if (e > 1.0e-4) {
+                    std.debug.print("  first r mismatch row={d}: ref={e:.6} gpu={e:.6} (n_rows={d}, v_len={d})\n", .{ i, ref.r[i], v_gpu[st.off_r + i], st.n_rows, model.v_len });
+                    break;
+                }
+            }
+        }
         std.debug.print(
             "[O2 | PER-SYNAPSE BOUND] max|step| GPU={d:.6} (FP64 ref={d:.6}) | bound < 1.0 with grad_clip=0, warmup=0, no 1-beta^t\n",
             .{ worst_step_gpu, worst_step_ref },
         );
-        if (worst_w > 1.0e-5 or worst_m > 1.0e-5 or worst_r > 1.0e-4 or worst_c > 1.0e-4 or worst_vb > 1.0e-4) return error.OccamParityFailed;
-        if (worst_step_gpu >= 1.0 + 1.0e-3) return error.OccamBoundViolated;
+        if (worst_w > 1.0e-5 or worst_m > 1.0e-5 or worst_r > 1.0e-4 or worst_c > 1.0e-4 or worst_vb > 1.0e-4) return error.ResolventAdamParityFailed;
+        if (worst_step_gpu >= 1.0 + 1.0e-3) return error.ResolventAdamBoundViolated;
     }
 
     // -------------------------------------------------------------------------
@@ -288,7 +296,7 @@ pub fn main() !void {
             steady_o = so;
         }
         std.debug.print(
-            "[O3 | DORMANT WAKEUP, 20k quiet steps then constant signal] AdamW: first={d:.3} peak={d:.3} (at +{d} steps) steady={d:.3} | Occam: first={d:.3} peak={d:.3} steady={d:.3}\n",
+            "[O3 | DORMANT WAKEUP, 20k quiet steps then constant signal] AdamW: first={d:.3} peak={d:.3} (at +{d} steps) steady={d:.3} | ResolventAdam: first={d:.3} peak={d:.3} steady={d:.3}\n",
             .{ first_a, peak_a, peak_a_k, steady_a, first_o, peak_o, steady_o },
         );
     }
@@ -310,11 +318,10 @@ pub fn main() !void {
         }
         var loss_ov: [256]f32 = undefined;
         const cids_1 = [1]i32{-1};
-        for ([_]mg.OptKind{ .adamw, .occam }) |kind| {
+        for ([_]mg.OptKind{ .adamw, .resolvent_adam }) |kind| {
             eng.perm_arena.resetTo(0);
             eng.work_arena.resetTo(0);
-            var model = try mg.GpuModelV6.initSeedOnGpu(&eng, gpa, 256, 2, 4, 0x2026_0256_0C0C);
-            model.opt_kind = kind;
+            var model = try mg.GpuModelV6.initSeedOnGpuWithOpt(&eng, gpa, 256, 2, 4, 0x2026_0256_0C0C, kind);
             var bpb_at: [5]f64 = undefined;
             const marks = [_]usize{ 0, 10, 20, 40, 79 };
             for (0..80) |s| {
@@ -345,43 +352,46 @@ pub fn main() !void {
         defer gpa.free(seq_4k);
         const tgt_4k = try gpa.alloc(i32, 4096);
         defer gpa.free(tgt_4k);
-        var m_a = try mg.GpuModelV6.initSeedOnGpu(&eng, gpa, 256, 2, 1, 0x2026_0256_0002);
-        var m_b = try mg.GpuModelV6.initSeedOnGpu(&eng, gpa, 256, 2, 1, 0x2026_0256_0002);
-        m_a.opt_kind = .occam;
-        m_b.opt_kind = .occam;
+        var m_a = try mg.GpuModelV6.initSeedOnGpuWithOpt(&eng, gpa, 256, 2, 1, 0x2026_0256_0002, .resolvent_adam);
+        var m_b = try mg.GpuModelV6.initSeedOnGpuWithOpt(&eng, gpa, 256, 2, 1, 0x2026_0256_0002, .resolvent_adam);
         for ([_]*mg.GpuModelV6{ &m_a, &m_b }) |mp| {
             for (0..30) |s| {
                 for (0..4096) |i| {
                     seq_4k[i] = passage[(i + s * 13) % passage.len];
                     tgt_4k[i] = passage[(i + s * 13 + 1) % passage.len];
                 }
-                _ = mp.stepTrainSinglePipeAsyncGpu(&eng, seq_4k, tgt_4k, 1.0e-3, 0.9, 0.999, 1.0e-8, 0.01, 0.0, s == 29);
+                _ = mp.stepTrainSinglePipeAsyncGpu(&eng, seq_4k, tgt_4k, 1.0e-3, 0.9, 0.999, 1.0e-8, 0.01, -1.0, s == 29);
             }
         }
         const n = m_a.layout.n_total;
-        const bufs = try gpa.alloc(f32, 6 * n);
-        defer gpa.free(bufs);
-        const wa = bufs[0..n];
-        const wb = bufs[n .. 2 * n];
-        const va = bufs[2 * n .. 3 * n];
-        const vb = bufs[3 * n .. 4 * n];
-        const w_straight = bufs[4 * n .. 5 * n];
-        const w_resumed = bufs[5 * n .. 6 * n];
+        const vn = m_a.v_len;
+        const wa = try gpa.alloc(f32, n);
+        defer gpa.free(wa);
+        const wb = try gpa.alloc(f32, n);
+        defer gpa.free(wb);
+        const va = try gpa.alloc(f32, vn);
+        defer gpa.free(va);
+        const vb = try gpa.alloc(f32, vn);
+        defer gpa.free(vb);
+        const w_straight = try gpa.alloc(f32, n);
+        defer gpa.free(w_straight);
+        const w_resumed = try gpa.alloc(f32, n);
+        defer gpa.free(w_resumed);
         cu.checkCu(cu.cuMemcpyDtoH_v2(wa.ptr, m_a.d_W_f32, n * 4), "wa");
         cu.checkCu(cu.cuMemcpyDtoH_v2(wb.ptr, m_b.d_W_f32, n * 4), "wb");
-        cu.checkCu(cu.cuMemcpyDtoH_v2(va.ptr, m_a.d_v_f32, n * 4), "va");
-        cu.checkCu(cu.cuMemcpyDtoH_v2(vb.ptr, m_b.d_v_f32, n * 4), "vb");
+        cu.checkCu(cu.cuMemcpyDtoH_v2(va.ptr, m_a.d_v_f32, vn * 4), "va");
+        cu.checkCu(cu.cuMemcpyDtoH_v2(vb.ptr, m_b.d_v_f32, vn * 4), "vb");
         const det_ok = std.mem.eql(u8, std.mem.sliceAsBytes(wa), std.mem.sliceAsBytes(wb)) and
             std.mem.eql(u8, std.mem.sliceAsBytes(va), std.mem.sliceAsBytes(vb));
 
-        const tmp_z: [*:0]const u8 = "/tmp/resolvent_occam_prove.v6ckpt";
+        const tmp_z: [*:0]const u8 = "/tmp/resolvent_adam_prove.v6ckpt";
         try m_a.saveCheckpoint(gpa, tmp_z, &eng);
         for (0..5) |s| {
             for (0..4096) |i| {
                 seq_4k[i] = passage[(i + s * 7) % passage.len];
                 tgt_4k[i] = passage[(i + s * 7 + 1) % passage.len];
             }
-            _ = m_a.stepTrainSinglePipeAsyncGpu(&eng, seq_4k, tgt_4k, 1.0e-3, 0.9, 0.999, 1.0e-8, 0.01, 0.0, s == 4);
+            _ = m_a.stepTrainSinglePipeAsyncGpu(&eng, seq_4k, tgt_4k, 1.0e-3, 0.9, 0.999, 1.0e-8, 0.01, -1.0, s == 4);
         }
         cu.checkCu(cu.cuMemcpyDtoH_v2(w_straight.ptr, m_a.d_W_f32, n * 4), "w_straight");
         try m_a.loadCheckpoint(gpa, tmp_z, &eng);
@@ -390,26 +400,26 @@ pub fn main() !void {
                 seq_4k[i] = passage[(i + s * 7) % passage.len];
                 tgt_4k[i] = passage[(i + s * 7 + 1) % passage.len];
             }
-            _ = m_a.stepTrainSinglePipeAsyncGpu(&eng, seq_4k, tgt_4k, 1.0e-3, 0.9, 0.999, 1.0e-8, 0.01, 0.0, s == 4);
+            _ = m_a.stepTrainSinglePipeAsyncGpu(&eng, seq_4k, tgt_4k, 1.0e-3, 0.9, 0.999, 1.0e-8, 0.01, -1.0, s == 4);
         }
         cu.checkCu(cu.cuMemcpyDtoH_v2(w_resumed.ptr, m_a.d_W_f32, n * 4), "w_resumed");
         _ = std.c.unlink(tmp_z);
         const resume_ok = std.mem.eql(u8, std.mem.sliceAsBytes(w_straight), std.mem.sliceAsBytes(w_resumed));
         std.debug.print("[O5 | BIT-IDENTITY] RunToRunBitDiff={d} | ResumeBitDiff={d}\n", .{ @intFromBool(!det_ok), @intFromBool(!resume_ok) });
-        if (!det_ok) return error.OccamNotDeterministic;
-        if (!resume_ok) return error.OccamResumeNotBitExact;
+        if (!det_ok) return error.ResolventAdamNotDeterministic;
+        if (!resume_ok) return error.ResolventAdamResumeNotBitExact;
     }
 
     // -------------------------------------------------------------------------
     // O6: Optimizer-only wall time per step (D=512 L=4)
     // -------------------------------------------------------------------------
     {
-        for ([_]mg.OptKind{ .adamw, .occam }) |kind| {
+        for ([_]mg.OptKind{ .adamw, .resolvent_adam }) |kind| {
             eng.perm_arena.resetTo(0);
             eng.work_arena.resetTo(0);
-            var model = try mg.GpuModelV6.initSeedOnGpu(&eng, gpa, 512, 4, 1, 0x0512_0004);
-            model.opt_kind = kind;
-            const clip: f32 = if (kind == .adamw) 1.0 else 0.0;
+            var model = try mg.GpuModelV6.initSeedOnGpuWithOpt(&eng, gpa, 512, 8, 1, 0x0512_0008, kind);
+            const perm_mib = @as(f64, @floatFromInt(eng.perm_arena.offset)) / (1024.0 * 1024.0);
+            const clip: f32 = if (kind == .adamw) 1.0 else -1.0;
             for (0..50) |_| model.enqueueAdamWGpu(&eng, 4096, 0, 0, 5.0e-4, 0.9, 0.999, 1.0e-8, 0.01, clip);
             eng.sync();
             const iters: usize = 500;
@@ -417,11 +427,11 @@ pub fn main() !void {
             for (0..iters) |_| model.enqueueAdamWGpu(&eng, 4096, 0, 0, 5.0e-4, 0.9, 0.999, 1.0e-8, 0.01, clip);
             eng.sync();
             const us = @as(f64, @floatFromInt(mg.monotonicNowNs() - t0)) * 1.0e-3 / @as(f64, @floatFromInt(iters));
-            std.debug.print("[O6 | OPTIMIZER STEP D=512 L=4 ({d:.2}M)] {s:5}: {d:.1} us/step\n", .{ @as(f64, @floatFromInt(model.layout.n_total)) / 1.0e6, @tagName(kind), us });
+            std.debug.print("[O6 | D=512 L=8 ({d:.2}M)] {s:5}: {d:.2} MiB persistent (L2={d} MiB) | {d:.1} us/step\n", .{ @as(f64, @floatFromInt(model.layout.n_total)) / 1.0e6, @tagName(kind), perm_mib, eng.l2_total_bytes / (1024 * 1024), us });
         }
     }
 
     std.debug.print("================================================================================\n", .{});
-    std.debug.print("  OCCAM OPTIMIZER PROOFS PASSED\n", .{});
+    std.debug.print("  RESOLVENT ADAM PROOFS PASSED\n", .{});
     std.debug.print("================================================================================\n", .{});
 }

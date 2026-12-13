@@ -1139,7 +1139,13 @@ pub fn main(init: std.process.Init) !void {
             warmup_set = true;
         } else if (std.mem.eql(u8, arg, "--optimizer")) {
             const name = args_it.next() orelse return error.MissingArg;
-            opt_kind = std.meta.stringToEnum(mg.OptKind, name) orelse return error.UnknownOptimizer;
+            if (std.mem.eql(u8, name, "adamw")) {
+                opt_kind = .adamw;
+            } else if (std.mem.eql(u8, name, "resolvent-adam") or std.mem.eql(u8, name, "resolvent_adam")) {
+                opt_kind = .resolvent_adam;
+            } else {
+                return error.UnknownOptimizer;
+            }
         } else if (std.mem.eql(u8, arg, "--seed")) {
             seed = try std.fmt.parseInt(u64, args_it.next() orelse return error.MissingArg, 0);
         } else if (std.mem.eql(u8, arg, "--corpus-root")) {
@@ -1176,10 +1182,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (D < 64 or (D % 64) != 0) return error.DimMustBeMultipleOf64;
-    // Occam optimizer is clock-free and self-bounding: no LR warmup, no global grad clip (unless explicitly overridden).
-    if (opt_kind == .occam) {
+    // Resolvent Adam is clock-free and threshold-free: no LR warmup, unconditional unit-norm gradient (-1.0) unless overridden.
+    if (opt_kind == .resolvent_adam) {
         if (!warmup_set) warmup_steps = 0;
-        if (!grad_clip_set) grad_clip = 0.0;
+        if (!grad_clip_set) grad_clip = -1.0;
     }
     max_lanes = @max(@as(usize, 1), @min(MAX_CHANNELS, max_lanes));
     max_c = @max(min_chunk, @min(MAX_LAUNCH_TOKENS, max_c));
@@ -1193,14 +1199,14 @@ pub fn main(init: std.process.Init) !void {
     // Strictly ONE indivisible, never-resetting living state `L.h` (`[1, L, D]` = `2 KiB` at `D=256, L=2`!):
     const n_channels: u32 = 1;
     batch_bytes = @min(MAX_LAUNCH_TOKENS, @max(min_chunk, batch_bytes));
-    const perm_need = layout.n_total * 18 + @as(usize, L) * @as(usize, D) * 4 + 16 * 1024 * 1024;
+    const bytes_per_param: usize = if (opt_kind == .resolvent_adam) 14 else 18;
+    const perm_need = layout.n_total * bytes_per_param + layout.resolventAdamState().n_floats * 4 + @as(usize, L) * @as(usize, D) * 4 + 16 * 1024 * 1024;
     const work_need = (@as(usize, L) + 2) * MAX_LAUNCH_TOKENS * @as(usize, D) * 28 + 128 * 1024 * 1024;
 
     const t_abi0 = mg.monotonicNowNs();
     var eng = mg.GpuEngineV6.init(perm_need, work_need);
     defer eng.deinit();
-    var model = try mg.GpuModelV6.initSeedOnGpu(&eng, gpa, D, L, n_channels, seed);
-    model.opt_kind = opt_kind;
+    var model = try mg.GpuModelV6.initSeedOnGpuWithOpt(&eng, gpa, D, L, n_channels, seed, opt_kind);
 
     const perm_mib = @as(f64, @floatFromInt(eng.perm_arena.offset)) / (1024.0 * 1024.0);
     const pinned_mib = @as(f64, @floatFromInt(eng.pinPersistentInL2())) / (1024.0 * 1024.0);

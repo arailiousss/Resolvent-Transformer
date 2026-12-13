@@ -55,8 +55,8 @@ pub const ParamLayout = struct {
     n_decay: usize,
     n_total: usize,
 
-    /// Occam optimizer state packed at the head of the `v` buffer (`r | c | inv_mean_c | vb`).
-    pub const OccamState = struct {
+    /// Resolvent Adam state packed at the head of `d_v_f32` (`r | c | inv_mean_c | vb`).
+    pub const ResolventAdamState = struct {
         n_rows: usize, // 256 + 3*L*D  (row view of [0, n_decay), rows of length D)
         n_mat: usize, // 1 + 3*L       (E, then W_u/W_g per layer, then W_out per layer)
         off_r: usize,
@@ -66,7 +66,7 @@ pub const ParamLayout = struct {
         n_floats: usize,
     };
 
-    pub fn occamState(self: ParamLayout) OccamState {
+    pub fn resolventAdamState(self: ParamLayout) ResolventAdamState {
         const d: usize = self.D;
         const l: usize = self.L;
         const n_rows = 256 + 3 * l * d;
@@ -513,10 +513,10 @@ pub const KernelSuite = struct {
     grad_norm_partial_sq: cu.CUfunction = null,
     finalize_grad_clip: cu.CUfunction = null,
     adamw_step_unified: cu.CUfunction = null,
-    occam_row_stats: cu.CUfunction = null,
-    occam_col_stats: cu.CUfunction = null,
-    occam_col_mean: cu.CUfunction = null,
-    occam_update: cu.CUfunction = null,
+    radam_row_stats: cu.CUfunction = null,
+    radam_col_stats: cu.CUfunction = null,
+    radam_col_mean: cu.CUfunction = null,
+    radam_update: cu.CUfunction = null,
 };
 
 pub const GpuEngineV6 = struct {
@@ -581,10 +581,10 @@ pub const GpuEngineV6 = struct {
         cu.checkCu(cu.cuModuleGetFunction(&self.k.grad_norm_partial_sq, self.cmod, "v6_grad_norm_partial_sq"), "get grad_norm_partial_sq");
         cu.checkCu(cu.cuModuleGetFunction(&self.k.finalize_grad_clip, self.cmod, "v6_finalize_grad_clip"), "get finalize_grad_clip");
         cu.checkCu(cu.cuModuleGetFunction(&self.k.adamw_step_unified, self.cmod, "v6_adamw_step_unified"), "get adamw_step_unified");
-        cu.checkCu(cu.cuModuleGetFunction(&self.k.occam_row_stats, self.cmod, "v6_occam_row_stats"), "get occam_row_stats");
-        cu.checkCu(cu.cuModuleGetFunction(&self.k.occam_col_stats, self.cmod, "v6_occam_col_stats"), "get occam_col_stats");
-        cu.checkCu(cu.cuModuleGetFunction(&self.k.occam_col_mean, self.cmod, "v6_occam_col_mean"), "get occam_col_mean");
-        cu.checkCu(cu.cuModuleGetFunction(&self.k.occam_update, self.cmod, "v6_occam_update"), "get occam_update");
+        cu.checkCu(cu.cuModuleGetFunction(&self.k.radam_row_stats, self.cmod, "v6_resolvent_adam_row_stats"), "get radam_row_stats");
+        cu.checkCu(cu.cuModuleGetFunction(&self.k.radam_col_stats, self.cmod, "v6_resolvent_adam_col_stats"), "get radam_col_stats");
+        cu.checkCu(cu.cuModuleGetFunction(&self.k.radam_col_mean, self.cmod, "v6_resolvent_adam_col_mean"), "get radam_col_mean");
+        cu.checkCu(cu.cuModuleGetFunction(&self.k.radam_update, self.cmod, "v6_resolvent_adam_update"), "get radam_update");
 
         cu.checkCu(cu.cuMemAllocHost_v2(&self.pinned_seq_raw, DMA_RING_SLOTS * DMA_MAX_TOKS * @sizeOf(i16)), "alloc pinned seq");
         cu.checkCu(cu.cuMemAllocHost_v2(&self.pinned_tgt_raw, DMA_RING_SLOTS * DMA_MAX_TOKS * @sizeOf(i32)), "alloc pinned tgt");
@@ -657,12 +657,13 @@ pub const GpuEngineV6 = struct {
     }
 };
 
-pub const OptKind = enum { adamw, occam };
+pub const OptKind = enum { adamw, resolvent_adam };
 
 pub const GpuModelV6 = struct {
     layout: ParamLayout,
     n_channels: u32,
     opt_kind: OptKind = .adamw,
+    v_len: usize = 0,
     d_W_f32: cu.CUdeviceptr, // [n_total] f32 master weights
     d_W_bf16: cu.CUdeviceptr, // [n_decay] bf16 Tensor-Core shadow weights
     d_grad_f32: cu.CUdeviceptr, // [n_total] f32 accumulated gradients
@@ -675,15 +676,20 @@ pub const GpuModelV6 = struct {
     opt_step: u64 = 0,
 
     pub fn initSeedOnGpu(eng: *GpuEngineV6, gpa: std.mem.Allocator, D: u32, L: u32, n_channels: u32, seed: u64) !GpuModelV6 {
+        return initSeedOnGpuWithOpt(eng, gpa, D, L, n_channels, seed, .adamw);
+    }
+
+    pub fn initSeedOnGpuWithOpt(eng: *GpuEngineV6, gpa: std.mem.Allocator, D: u32, L: u32, n_channels: u32, seed: u64, opt_kind: OptKind) !GpuModelV6 {
         const layout = ParamLayout.compute(D, L);
         const n_ch = @max(@as(u32, 1), n_channels);
+        const v_len: usize = if (opt_kind == .resolvent_adam) layout.resolventAdamState().n_floats else layout.n_total;
 
         const d_W_bf16 = eng.perm_arena.alloc(layout.n_decay * @sizeOf(u16));
         const d_chan_states_f32 = eng.perm_arena.alloc(@as(usize, n_ch) * @as(usize, L) * @as(usize, D) * @sizeOf(f32));
         const d_W_f32 = eng.perm_arena.alloc(layout.n_total * @sizeOf(f32));
         const d_grad_f32 = eng.perm_arena.alloc(layout.n_total * @sizeOf(f32));
         const d_m_f32 = eng.perm_arena.alloc(layout.n_total * @sizeOf(f32));
-        const d_v_f32 = eng.perm_arena.alloc(layout.n_total * @sizeOf(f32));
+        const d_v_f32 = eng.perm_arena.alloc(v_len * @sizeOf(f32));
         const d_partial_sq_f32 = eng.perm_arena.alloc(256 * @sizeOf(f32));
         const d_scale_and_norm_f32 = eng.perm_arena.alloc(8 * @sizeOf(f32));
         const d_sum_nats_f32 = eng.perm_arena.alloc(4 * @sizeOf(f32));
@@ -695,13 +701,15 @@ pub const GpuModelV6 = struct {
         cu.checkCu(cu.cuMemcpyHtoDAsync_v2(d_W_f32, host_w.ptr, layout.n_total * @sizeOf(f32), eng.stream), "upload W_f32");
         cu.checkCu(cu.cuMemsetD32Async(d_grad_f32, 0, layout.n_total, eng.stream), "zero grad");
         cu.checkCu(cu.cuMemsetD32Async(d_m_f32, 0, layout.n_total, eng.stream), "zero m");
-        cu.checkCu(cu.cuMemsetD32Async(d_v_f32, 0, layout.n_total, eng.stream), "zero v");
+        cu.checkCu(cu.cuMemsetD32Async(d_v_f32, 0, v_len, eng.stream), "zero v");
         cu.checkCu(cu.cuMemsetD32Async(d_chan_states_f32, 0, @as(usize, n_ch) * @as(usize, L) * @as(usize, D), eng.stream), "zero chan_states");
         cu.checkCu(cu.cuMemsetD32Async(d_scale_and_norm_f32, 0, 8, eng.stream), "zero scale_and_norm");
 
         var self = GpuModelV6{
             .layout = layout,
             .n_channels = n_ch,
+            .opt_kind = opt_kind,
+            .v_len = v_len,
             .d_W_f32 = d_W_f32,
             .d_W_bf16 = d_W_bf16,
             .d_grad_f32 = d_grad_f32,
@@ -1329,8 +1337,8 @@ pub const GpuModelV6 = struct {
             cu.checkCu(cu.cuLaunchKernel(eng.k.finalize_grad_clip, 1, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "finalize_grad_clip");
         }
 
-        if (self.opt_kind == .occam) {
-            self.enqueueOccamUpdate(eng, lr, beta1, beta2, eps, wd);
+        if (self.opt_kind == .resolvent_adam) {
+            self.enqueueResolventAdamUpdate(eng, lr, beta1, beta2, eps, wd);
             return;
         }
 
@@ -1366,13 +1374,10 @@ pub const GpuModelV6 = struct {
         }
     }
 
-    /// Occam optimizer (rank-1 factored `v` + bounded `1D` resolvent step, `0` bias-correction clock).
-    /// Uses `scale_and_norm[0]` from `v6_finalize_grad_clip` (pass `max_grad_norm = 0` for no clip).
-    /// All state lives in `d_m_f32` (dense momentum) + the head of `d_v_f32` (`r | c | inv_mean_c | vb`),
-    /// so the existing `.v6ckpt` save/load and bit-exact resume paths carry it unchanged.
-    /// `sigma0 = eps` (the same `1e-8` noise floor AdamW adds to `sqrt(v)`).
-    fn enqueueOccamUpdate(self: *GpuModelV6, eng: *const GpuEngineV6, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) void {
-        const st = self.layout.occamState();
+    /// Resolvent Adam (rank-1 factored `v` + bounded `1D` resolvent step `m / sqrt(v + m^2 + s0^2)`, `0` bias-correction clock).
+    /// Uses `scale_and_norm[0]` from `v6_finalize_grad_clip` (`max_grad_norm = 0` for local unclipped, `-1` for unit-norm).
+    fn enqueueResolventAdamUpdate(self: *GpuModelV6, eng: *const GpuEngineV6, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) void {
+        const st = self.layout.resolventAdamState();
         const D: u32 = self.layout.D;
         const inv_D: f32 = 1.0 / @as(f32, @floatFromInt(D));
         const sigma0_sq: f32 = eps * eps;
@@ -1392,7 +1397,7 @@ pub const GpuModelV6 = struct {
             var p_id = inv_D;
             var p_b2 = beta2;
             var args = [_]*anyopaque{ @ptrCast(&p_g), @ptrCast(&p_sn), @ptrCast(&p_r), @ptrCast(&p_nr), @ptrCast(&p_d), @ptrCast(&p_id), @ptrCast(&p_b2) };
-            cu.checkCu(cu.cuLaunchKernel(eng.k.occam_row_stats, (n_rows_u32 + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "occam_row_stats");
+            cu.checkCu(cu.cuLaunchKernel(eng.k.radam_row_stats, (n_rows_u32 + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "radam_row_stats");
         }
         {
             var p_g = self.d_grad_f32;
@@ -1402,18 +1407,19 @@ pub const GpuModelV6 = struct {
             var p_id = inv_D;
             var p_b2 = beta2;
             var args = [_]*anyopaque{ @ptrCast(&p_g), @ptrCast(&p_sn), @ptrCast(&p_c), @ptrCast(&p_d), @ptrCast(&p_id), @ptrCast(&p_b2) };
-            cu.checkCu(cu.cuLaunchKernel(eng.k.occam_col_stats, n_mat_u32, D / 32, 1, 256, 1, 1, 0, eng.stream, &args, null), "occam_col_stats");
+            cu.checkCu(cu.cuLaunchKernel(eng.k.radam_col_stats, n_mat_u32, D / 32, 1, 256, 1, 1, 0, eng.stream, &args, null), "radam_col_stats");
         }
         {
             var p_c = d_c;
             var p_im = d_im;
             var p_d = D;
             var p_id = inv_D;
-            var p_s0 = sigma0_sq;
-            var args = [_]*anyopaque{ @ptrCast(&p_c), @ptrCast(&p_im), @ptrCast(&p_d), @ptrCast(&p_id), @ptrCast(&p_s0) };
-            cu.checkCu(cu.cuLaunchKernel(eng.k.occam_col_mean, n_mat_u32, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "occam_col_mean");
+            var args = [_]*anyopaque{ @ptrCast(&p_c), @ptrCast(&p_im), @ptrCast(&p_d), @ptrCast(&p_id) };
+            cu.checkCu(cu.cuLaunchKernel(eng.k.radam_col_mean, n_mat_u32, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "radam_col_mean");
         }
         {
+            std.debug.assert(@popCount(D) == 1);
+            const log2_D: u32 = @ctz(D);
             const n_total_u32: u32 = @intCast(self.layout.n_total);
             var p_wf = self.d_W_f32;
             var p_wb = self.d_W_bf16;
@@ -1426,7 +1432,7 @@ pub const GpuModelV6 = struct {
             var p_sn = self.d_scale_and_norm_f32;
             var p_nd: u32 = @intCast(self.layout.n_decay);
             var p_nt = n_total_u32;
-            var p_d = D;
+            var p_l2d = log2_D;
             var p_lr = lr;
             var p_b1 = beta1;
             var p_b2 = beta2;
@@ -1434,10 +1440,10 @@ pub const GpuModelV6 = struct {
             var p_wd = wd;
             var args = [_]*anyopaque{
                 @ptrCast(&p_wf), @ptrCast(&p_wb), @ptrCast(&p_g),  @ptrCast(&p_m),  @ptrCast(&p_r),  @ptrCast(&p_c),
-                @ptrCast(&p_im), @ptrCast(&p_vb), @ptrCast(&p_sn), @ptrCast(&p_nd), @ptrCast(&p_nt), @ptrCast(&p_d),
+                @ptrCast(&p_im), @ptrCast(&p_vb), @ptrCast(&p_sn), @ptrCast(&p_nd), @ptrCast(&p_nt), @ptrCast(&p_l2d),
                 @ptrCast(&p_lr), @ptrCast(&p_b1), @ptrCast(&p_b2), @ptrCast(&p_s0), @ptrCast(&p_wd),
             };
-            cu.checkCu(cu.cuLaunchKernel(eng.k.occam_update, (n_total_u32 + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "occam_update");
+            cu.checkCu(cu.cuLaunchKernel(eng.k.radam_update, (n_total_u32 + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "radam_update");
         }
     }
 
@@ -1962,7 +1968,7 @@ pub const GpuModelV6 = struct {
         const ptrs = [_]struct { d: cu.CUdeviceptr, len: usize }{
             .{ .d = self.d_W_f32, .len = n_tot },
             .{ .d = self.d_m_f32, .len = n_tot },
-            .{ .d = self.d_v_f32, .len = n_tot },
+            .{ .d = self.d_v_f32, .len = self.v_len },
             .{ .d = self.d_chan_states_f32, .len = n_ch_elems },
         };
         for (ptrs) |item| {
@@ -1994,7 +2000,7 @@ pub const GpuModelV6 = struct {
         const ptrs = [_]struct { d: cu.CUdeviceptr, len: usize }{
             .{ .d = self.d_W_f32, .len = n_tot },
             .{ .d = self.d_m_f32, .len = n_tot },
-            .{ .d = self.d_v_f32, .len = n_tot },
+            .{ .d = self.d_v_f32, .len = self.v_len },
             .{ .d = self.d_chan_states_f32, .len = n_ch_elems },
         };
         for (ptrs) |item| {

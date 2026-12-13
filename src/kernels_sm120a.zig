@@ -1262,7 +1262,9 @@ export fn v6_finalize_grad_clip(
         if (lane == 0) {
             const gnorm = sqrtExactF32(tot_sq);
             var clip_coef: f32 = 1.0;
-            if (max_grad_norm > 0.0 and gnorm > max_grad_norm) {
+            if (max_grad_norm < 0.0) {
+                clip_coef = rsqrtExactF32(tot_sq + 1.0e-12);
+            } else if (max_grad_norm > 0.0 and gnorm > max_grad_norm) {
                 clip_coef = max_grad_norm * rsqrtExactF32(tot_sq + 1.0e-12);
             }
             inout_scale_norm_bpb_f32[0] = inv_tokens * clip_coef;
@@ -1326,7 +1328,7 @@ export fn v6_adamw_step_unified(
 }
 
 // =============================================================================
-// 7. Occam Optimizer: Rank-1 Factored Second Moment + 1D Resolvent Step
+// 7. Resolvent Adam: Rank-1 Factored Second Moment + 1D Resolvent Step
 // =============================================================================
 //
 // Row view of the `2D` region: `n_decay = D * n_rows`, `n_rows = 256 + 3*L*D` (every matrix row has length `D`).
@@ -1343,10 +1345,10 @@ export fn v6_adamw_step_unified(
 // `1D` `b_g` tail keeps a dense `v` (`L*D` floats) with the same bounded step and `wd = 0`.
 // Every reduction is a fixed-order warp/CTA tree: `0` atomics, bit-deterministic.
 
-var sm_occam_cols: [8 * 32]f32 align(16) addrspace(.shared) = undefined;
+var sm_radam_cols: [8 * 32]f32 align(16) addrspace(.shared) = undefined;
 
 /// One warp per row, `4` rows/CTA. Launch: `grid = ((n_rows + 3) / 4)`, `block = 128`.
-export fn v6_occam_row_stats(
+export fn v6_resolvent_adam_row_stats(
     grad_f32: [*]addrspace(.global) const f32,
     scale_and_norm_f32: [*]addrspace(.global) const f32,
     r_state: [*]addrspace(.global) f32,
@@ -1375,7 +1377,7 @@ export fn v6_occam_row_stats(
 }
 
 /// Per-block column energy. Launch: `grid = (n_mat, D / 32)`, `block = 256` (`8` warps split the rows).
-export fn v6_occam_col_stats(
+export fn v6_resolvent_adam_col_stats(
     grad_f32: [*]addrspace(.global) const f32,
     scale_and_norm_f32: [*]addrspace(.global) const f32,
     c_state: [*]addrspace(.global) f32,
@@ -1399,7 +1401,7 @@ export fn v6_occam_col_stats(
         const g = grad_f32[@as(usize, row0 + r) * d_usz + @as(usize, j)] * s;
         sq = fmaF32(g, g, sq);
     }
-    const sm_ptr = smemPtrU32(&sm_occam_cols);
+    const sm_ptr = smemPtrU32(&sm_radam_cols);
     stSharedF32(sm_ptr, warp * 32 + lane, sq);
     barSync();
     if (warp == 0) {
@@ -1414,12 +1416,11 @@ export fn v6_occam_col_stats(
 }
 
 /// `inv_mean_c[k] = 1 / (mean_j c[k, j] + s0^2)`. Launch: `grid = n_mat`, `block = 256`.
-export fn v6_occam_col_mean(
+export fn v6_resolvent_adam_col_mean(
     c_state: [*]addrspace(.global) const f32,
     out_inv_mean_c: [*]addrspace(.global) f32,
     D: u32,
     inv_D: f32,
-    sigma0_sq: f32,
 ) callconv(.nvptx_kernel) void {
     const tid = tidX();
     const warp = tid >> 5;
@@ -1439,13 +1440,13 @@ export fn v6_occam_col_mean(
         const v = if (lane < 8) ldSharedF32(sm_ptr, lane) else 0.0;
         const tot = warpSumF32(v);
         if (lane == 0) {
-            out_inv_mean_c[k] = rcpExactF32(fmaF32(tot, inv_D, sigma0_sq));
+            out_inv_mean_c[k] = rcpExactF32(fmaF32(tot, inv_D, 1.0e-30));
         }
     }
 }
 
 /// Elementwise update over all `n_total` params. Launch: `grid = (n_total + 255) / 256`, `block = 256`.
-export fn v6_occam_update(
+export fn v6_resolvent_adam_update(
     W_f32: [*]addrspace(.global) f32,
     W_bf16: [*]addrspace(.global) u16,
     grad_f32: [*]addrspace(.global) f32,
@@ -1457,7 +1458,7 @@ export fn v6_occam_update(
     scale_and_norm_f32: [*]addrspace(.global) const f32,
     n_decay: u32,
     n_total: u32,
-    D: u32,
+    log2_D: u32,
     lr: f32,
     beta1: f32,
     beta2: f32,
@@ -1474,10 +1475,12 @@ export fn v6_occam_update(
 
     var w = W_f32[idx];
     if (idx < n_decay) {
-        const row = idx / D;
-        const j = idx - row * D;
-        const k: u32 = if (row < 256) 0 else 1 + (row - 256) / D;
-        const v = r_state[row] * c_state[k * D + j] * inv_mean_c[k];
+        const sh: u5 = @intCast(log2_D);
+        const d_mask: u32 = (@as(u32, 1) << sh) - 1;
+        const row = idx >> sh;
+        const j = idx & d_mask;
+        const k: u32 = if (row < 256) 0 else 1 + ((row - 256) >> sh);
+        const v = r_state[row] * (c_state[(k << sh) + j] * inv_mean_c[k]);
         const step = m_new * rsqrtExactF32(fmaF32(m_new, m_new, v + sigma0_sq));
         w = fmaF32(-lr * wd, w, w);
         w = fmaF32(-lr, step, w);

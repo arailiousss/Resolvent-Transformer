@@ -62,20 +62,20 @@ pub fn build(b: *std.Build) void {
     const prove_step = b.step("prove", "Run FP64 gradient proofs, sm_120a BF16 Tensor-Core parity, and throughput benchmarks");
     prove_step.dependOn(&run_prove.step);
 
-    // 2b. `resolvent-occam-prove`: Occam optimizer FP64 parity, per-synapse bound, determinism/resume, timing
-    const occam_prove_mod = b.createModule(.{
-        .root_source_file = b.path("src/occam_prove_main.zig"),
+    // 2b. `resolvent-adam-prove`: Resolvent Adam FP64 parity, per-synapse bound, determinism/resume, timing
+    const radam_prove_mod = b.createModule(.{
+        .root_source_file = b.path("src/resolvent_adam_prove_main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    addCudaDeps(occam_prove_mod, cubin_file, ptx_file);
-    const occam_prove_exe = b.addExecutable(.{
-        .name = "resolvent-occam-prove",
-        .root_module = occam_prove_mod,
+    addCudaDeps(radam_prove_mod, cubin_file, ptx_file);
+    const radam_prove_exe = b.addExecutable(.{
+        .name = "resolvent-adam-prove",
+        .root_module = radam_prove_mod,
     });
-    const install_occam_prove = b.addInstallArtifact(occam_prove_exe, .{});
-    b.getInstallStep().dependOn(&install_occam_prove.step);
+    const install_radam_prove = b.addInstallArtifact(radam_prove_exe, .{});
+    b.getInstallStep().dependOn(&install_radam_prove.step);
 
     // 3. `resolvent-train`: Exact-Minute 1962->2026 42-Stream Chronological 7-Line Resolvent Trainer
     const train_mod = b.createModule(.{

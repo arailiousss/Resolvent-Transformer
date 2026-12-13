@@ -35,12 +35,12 @@ All runs below read the exact same `60.827 GB` (`14,850,432` steps) chronologica
 ## Repository Layout
 
 - `build.zig` — Zig build compiling `src/kernels_sm120a.zig` to PTX (`nvptx64-cuda -mcpu sm_120a`) → `ptxas -arch=sm_120a -O3` cubin embedded into the binaries.
-- `src/kernels_sm120a.zig` — Blackwell `sm_120a` CUDA kernels (coalesced `32×32` corner-turn 2-pass associative prefix/suffix scans, warp-per-row zero-$\gamma$ `RMSNorm`, SMEM tiled embedding backward, fused Softmax-CE, `AdamW`, and experimental `--optimizer occam`).
+- `src/kernels_sm120a.zig` — Blackwell `sm_120a` CUDA kernels (coalesced `32×32` corner-turn 2-pass associative prefix/suffix scans, warp-per-row zero-$\gamma$ `RMSNorm`, SMEM tiled embedding backward, fused Softmax-CE, `AdamW`, and `Resolvent Adam`).
 - `src/cuda_sys.zig` — Minimal direct C-ABI bindings to `libcuda.so.1` and `libcublas.so.13`.
 - `src/model_gpu.zig` — GPU engine, `64`-slot `CUevent`-guarded pinned DMA ring, dual-stream weight-gradient overlap, FP64 CPU reference, and atomic `.v6ckpt` persistence.
 - `src/train_main.zig` — Online chronological trainer (`resolvent-train`) with zero-leakage 5-pillar and receding-horizon future-OOD evaluation.
 - `src/talk_main.zig` — Pure-CPU, zero-GPU interactive byte voice (`resolvent-talk`) reading saved `.v6ckpt` files.
-- `src/prove_main.zig` & `src/occam_prove_main.zig` — PTX instruction audit, FP64 finite-difference gradient verification, GPU-vs-FP64 parity, bit-exact async/sync & pause/resume proofs.
+- `src/prove_main.zig` & `src/resolvent_adam_prove_main.zig` — PTX instruction audit, FP64 finite-difference gradient verification, GPU-vs-FP64 parity, bit-exact async/sync & pause/resume proofs.
 - `web_dashboard.py` — Zero-GPU-touch live web trajectory viewer (`http://localhost:8788`).
 
 ## Building
