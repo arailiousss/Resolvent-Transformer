@@ -77,11 +77,15 @@ inline fn warpSumF32(val: f32) f32 {
     return v;
 }
 
-var sm_pk_red: [8 * 64]f32 align(16) addrspace(.shared) = undefined;
-var sm_pk_db: [8]f32 align(16) addrspace(.shared) = undefined;
+var sm_pk_red_q: [4 * 64]f32 align(16) addrspace(.shared) = undefined;
+var sm_pk_red_a: [4 * 64]f32 align(16) addrspace(.shared) = undefined;
+var sm_pk_db: [4]f32 align(16) addrspace(.shared) = undefined;
 
-inline fn smemPtrRed() u32 {
-    return asm ("cvt.u32.u64 %[ret], %[p];" : [ret] "=r" (-> u32) : [p] "l" (@intFromPtr(&sm_pk_red)));
+inline fn smemPtrRedQ() u32 {
+    return asm ("cvt.u32.u64 %[ret], %[p];" : [ret] "=r" (-> u32) : [p] "l" (@intFromPtr(&sm_pk_red_q)));
+}
+inline fn smemPtrRedA() u32 {
+    return asm ("cvt.u32.u64 %[ret], %[p];" : [ret] "=r" (-> u32) : [p] "l" (@intFromPtr(&sm_pk_red_a)));
 }
 inline fn smemPtrDb() u32 {
     return asm ("cvt.u32.u64 %[ret], %[p];" : [ret] "=r" (-> u32) : [p] "l" (@intFromPtr(&sm_pk_db)));
@@ -243,7 +247,7 @@ export fn pk_prep_fwd(
 
 /// 2. `pk_sparse_householder_fwd`: Exact `O(64 * D)` sparse Householder state scan over `M = D^2` slots.
 ///    Updates `H [B, M, D]` in place, emits `k_saved [T, D]`, `Y_f32 [T, D]`, `Y_bf16 [T, D]`.
-///    Launch: `grid = (D / 8, B, 1)`, `block = (256, 1, 1)` (`8` warps = `8` columns `d` per CTA).
+///    Launch: `grid = (D / 4, B, 1)`, `block = (128, 1, 1)` (`4` warps = `4` columns `d` per CTA, 2x SM occupancy).
 export fn pk_sparse_householder_fwd(
     U_f32: [*]addrspace(.global) const f32,
     idx_a: [*]addrspace(.global) const u32,
@@ -262,7 +266,7 @@ export fn pk_sparse_householder_fwd(
     const tid = tidX();
     const warp = tid >> 5;
     const lane = tid & 31;
-    const d = ctaidX() * 8 + warp;
+    const d = ctaidX() * 4 + warp;
     const b = ctaidY();
     if (d >= D) return;
 
@@ -294,7 +298,6 @@ export fn pk_sparse_householder_fwd(
         const qw0 = wq_f32[k_base + lane];
         const qw1 = wq_f32[k_base + lane + 32];
         const y_td = warpSumF32(fmaF32(qw0, H_f32[h_base + qi0 * d_usz + d], qw1 * H_f32[h_base + qi1 * d_usz + d]));
-        syncWarp();
         if (lane == 0) {
             out_k_f32[t * d_usz + d] = k_td;
             out_Y_f32[t * d_usz + d] = y_td;
@@ -304,9 +307,8 @@ export fn pk_sparse_householder_fwd(
 }
 
 /// 3. `pk_sparse_householder_bwd`: Zero-`H_hist`, zero-atomic reversible backward (`t = C-1 .. 0`).
-///    Un-updates `H_C -> H_0` in place, updates `dH [B, M, D]` in place, emits `dU [T, D]` and
-///    CTA-partial sums `part_dwq [T, n_ctas, 64]`, `part_dwa [T, n_ctas, 64]`, `part_dbeta [T, n_ctas]`.
-///    Launch: `grid = (D / 8, B, 1)`, `block = (256, 1, 1)`.
+///    Uses contiguous `[n_ctas, T, 64]` partial layout + single `barSync` per token + `D / 4` CTAs.
+///    Launch: `grid = (D / 4, B, 1)`, `block = (128, 1, 1)`.
 export fn pk_sparse_householder_bwd(
     U_f32: [*]addrspace(.global) const f32,
     k_saved_f32: [*]addrspace(.global) const f32,
@@ -325,20 +327,22 @@ export fn pk_sparse_householder_bwd(
     C: u32,
     D: u32,
     M: u32,
-    n_ctas: u32,
+    T_total: u32,
 ) callconv(.nvptx_kernel) void {
     const tid = tidX();
     const warp = tid >> 5;
     const lane = tid & 31;
     const cta = ctaidX();
-    const d = cta * 8 + warp;
+    const d = cta * 4 + warp;
     const b = ctaidY();
     if (d >= D) return;
 
     const d_usz: usize = D;
     const h_base: usize = @as(usize, b) * @as(usize, M) * d_usz;
     const t0_b: usize = @as(usize, b) * @as(usize, C);
-    const sm_r = smemPtrRed();
+    const cta_t_base: usize = @as(usize, cta) * @as(usize, T_total);
+    const sm_rq = smemPtrRedQ();
+    const sm_ra = smemPtrRedA();
     const sm_db = smemPtrDb();
 
     var step: u32 = 0;
@@ -357,22 +361,10 @@ export fn pk_sparse_householder_bwd(
         const hq1 = H_f32[qoff1];
         dH_f32[qoff0] = fmaF32(qw0, dy, dH_f32[qoff0]);
         dH_f32[qoff1] = fmaF32(qw1, dy, dH_f32[qoff1]);
+        syncWarp();
 
-        stSharedF32(sm_r, warp * 64 + lane, dy * hq0);
-        stSharedF32(sm_r, warp * 64 + lane + 32, dy * hq1);
-        barSync();
-        if (warp == 0) {
-            var sq0: f32 = 0.0;
-            var sq1: f32 = 0.0;
-            inline for (0..8) |w| {
-                sq0 += ldSharedF32(sm_r, @as(u32, @intCast(w)) * 64 + lane);
-                sq1 += ldSharedF32(sm_r, @as(u32, @intCast(w)) * 64 + lane + 32);
-            }
-            const p_off = (t * @as(usize, n_ctas) + cta) * 64;
-            part_dwq[p_off + lane] = sq0;
-            part_dwq[p_off + lane + 32] = sq1;
-        }
-        barSync();
+        stSharedF32(sm_rq, warp * 64 + lane, dy * hq0);
+        stSharedF32(sm_rq, warp * 64 + lane + 32, dy * hq1);
 
         const ai0: usize = idx_a[k_base + lane];
         const ai1: usize = idx_a[k_base + lane + 32];
@@ -405,23 +397,31 @@ export fn pk_sparse_householder_bwd(
         dH_f32[aoff0] = fmaF32(w0, dk_td, dh0);
         dH_f32[aoff1] = fmaF32(w1, dk_td, dh1);
 
-        stSharedF32(sm_r, warp * 64 + lane, fmaF32(dh0, delta, dk_td * ha0));
-        stSharedF32(sm_r, warp * 64 + lane + 32, fmaF32(dh1, delta, dk_td * ha1));
+        stSharedF32(sm_ra, warp * 64 + lane, fmaF32(dh0, delta, dk_td * ha0));
+        stSharedF32(sm_ra, warp * 64 + lane + 32, fmaF32(dh1, delta, dk_td * ha1));
         barSync();
+
         if (warp == 0) {
+            const p_off = (cta_t_base + t) * 64;
+            var sq0: f32 = 0.0;
+            var sq1: f32 = 0.0;
             var sa0: f32 = 0.0;
             var sa1: f32 = 0.0;
-            inline for (0..8) |w| {
-                sa0 += ldSharedF32(sm_r, @as(u32, @intCast(w)) * 64 + lane);
-                sa1 += ldSharedF32(sm_r, @as(u32, @intCast(w)) * 64 + lane + 32);
+            inline for (0..4) |w| {
+                const wb: u32 = @as(u32, @intCast(w)) * 64;
+                sq0 += ldSharedF32(sm_rq, wb + lane);
+                sq1 += ldSharedF32(sm_rq, wb + lane + 32);
+                sa0 += ldSharedF32(sm_ra, wb + lane);
+                sa1 += ldSharedF32(sm_ra, wb + lane + 32);
             }
-            const p_off = (t * @as(usize, n_ctas) + cta) * 64;
+            part_dwq[p_off + lane] = sq0;
+            part_dwq[p_off + lane + 32] = sq1;
             part_dwa[p_off + lane] = sa0;
             part_dwa[p_off + lane + 32] = sa1;
             if (lane == 0) {
                 var sdb: f32 = 0.0;
-                inline for (0..8) |w| sdb += ldSharedF32(sm_db, @as(u32, @intCast(w)));
-                part_dbeta[t * @as(usize, n_ctas) + cta] = sdb;
+                inline for (0..4) |w| sdb += ldSharedF32(sm_db, @as(u32, @intCast(w)));
+                part_dbeta[cta_t_base + t] = sdb;
             }
         }
         barSync();
@@ -429,7 +429,7 @@ export fn pk_sparse_householder_bwd(
 }
 
 /// 4. `pk_sparse_reapply_fwd`: Restores `H_0 -> H_C` after reversible backward (`0` extra VRAM!).
-///    Launch: `grid = (D / 8, B, 1)`, `block = (256, 1, 1)`.
+///    Launch: `grid = (D / 4, B, 1)`, `block = (128, 1, 1)`.
 export fn pk_sparse_reapply_fwd(
     U_f32: [*]addrspace(.global) const f32,
     k_saved_f32: [*]addrspace(.global) const f32,
@@ -444,7 +444,7 @@ export fn pk_sparse_reapply_fwd(
     const tid = tidX();
     const warp = tid >> 5;
     const lane = tid & 31;
-    const d = ctaidX() * 8 + warp;
+    const d = ctaidX() * 4 + warp;
     const b = ctaidY();
     if (d >= D) return;
     const d_usz: usize = D;
@@ -515,14 +515,14 @@ export fn pk_prep_bwd(
         out_dP_bf16[p_base + 5 * d_usz + d] = 0;
     }
 
-    // Reduce `part_dwa`, `part_dwq` across `n_ctas` (2 slots per lane)
+    // Reduce `part_dwa`, `part_dwq` across `n_ctas` (layout `[n_ctas, T, 64]`, 2 slots per lane)
     var dwa0: f32 = 0.0;
     var dwa1: f32 = 0.0;
     var dwq0: f32 = 0.0;
     var dwq1: f32 = 0.0;
     var c: u32 = 0;
     while (c < n_ctas) : (c += 1) {
-        const off = (@as(usize, t) * @as(usize, n_ctas) + c) * 64;
+        const off = (@as(usize, c) * @as(usize, T) + @as(usize, t)) * 64;
         dwa0 += part_dwa[off + lane];
         dwa1 += part_dwa[off + lane + 32];
         dwq0 += part_dwq[off + lane];
@@ -584,7 +584,7 @@ export fn pk_prep_bwd(
     if (lane == 0) {
         var dbeta: f32 = 0.0;
         var cc: u32 = 0;
-        while (cc < n_ctas) : (cc += 1) dbeta += part_dbeta[@as(usize, t) * @as(usize, n_ctas) + cc];
+        while (cc < n_ctas) : (cc += 1) dbeta += part_dbeta[@as(usize, cc) * @as(usize, T) + @as(usize, t)];
         const g = g_f32[t];
         const denom = 1.0 + g * g;
         const inv_d = rcpExactF32(denom);

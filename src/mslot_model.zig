@@ -398,7 +398,7 @@ pub const MslotModel = struct {
         // Optional `M = D^2` Product-Key layer scratch buffers (0 bytes if `pk_layer == null`)
         const has_pk = (self.layout.pk_layer != null);
         const pk_M: u32 = D * D;
-        const pk_ctas: u32 = D / 8;
+        const pk_ctas: u32 = D / 4;
         const d_pk_P = if (has_pk) eng.work_arena.alloc(t_usz * 6 * d_usz * @sizeOf(f32)) else 0;
         const d_pk_a_ir = if (has_pk) eng.work_arena.alloc(t_usz * 8 * @sizeOf(u32)) else 0;
         const d_pk_a_ic = if (has_pk) eng.work_arena.alloc(t_usz * 8 * @sizeOf(u32)) else 0;
@@ -484,7 +484,7 @@ pub const MslotModel = struct {
                     var pD = D;
                     var pM = pk_M;
                     var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&piq), @ptrCast(&pwq), @ptrCast(&pbt), @ptrCast(&pH), @ptrCast(&pk_o), @ptrCast(&pY), @ptrCast(&pYb), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM) };
-                    cu.checkCu(cu.cuLaunchKernel(self.mk.pk_sparse_fwd, pk_ctas, B, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_fwd");
+                    cu.checkCu(cu.cuLaunchKernel(self.mk.pk_sparse_fwd, pk_ctas, B, 1, 128, 1, 1, 0, eng.stream, &args, null), "pk_fwd");
                 }
                 cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, T, D, D, 1.0, d_Yb_l, cu.CUDA_R_16BF, self.ptrWBf16(self.layout.offWOut(l)), cu.CUDA_R_16BF, 0.0, d_proj, cu.CUDA_R_32F);
                 {
@@ -605,11 +605,14 @@ pub const MslotModel = struct {
                 var p_g = d_g_l;
                 var p_ar = d_ars_l;
                 var p_qr = d_qrs_l;
+                var p_asc = d_A_sc;
+                var p_usc = d_U_sc;
                 var p_t = T;
                 var p_d = D;
                 var p_m = M;
                 var p_P = P;
-                var args = [_]*anyopaque{ @ptrCast(&p_p), @ptrCast(&p_bg), @ptrCast(&p_u), @ptrCast(&p_a), @ptrCast(&p_q), @ptrCast(&p_b), @ptrCast(&p_g), @ptrCast(&p_ar), @ptrCast(&p_qr), @ptrCast(&p_t), @ptrCast(&p_d), @ptrCast(&p_m), @ptrCast(&p_P) };
+                var p_es: u32 = 1;
+                var args = [_]*anyopaque{ @ptrCast(&p_p), @ptrCast(&p_bg), @ptrCast(&p_u), @ptrCast(&p_a), @ptrCast(&p_q), @ptrCast(&p_b), @ptrCast(&p_g), @ptrCast(&p_ar), @ptrCast(&p_qr), @ptrCast(&p_asc), @ptrCast(&p_usc), @ptrCast(&p_t), @ptrCast(&p_d), @ptrCast(&p_m), @ptrCast(&p_P), @ptrCast(&p_es) };
                 cu.checkCu(cu.cuLaunchKernel(self.mk.prep_fwd, (T + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "prep_fwd");
             }
             {
@@ -623,29 +626,6 @@ pub const MslotModel = struct {
                 var pm = M;
                 var args = [_]*anyopaque{ @ptrCast(&pa), @ptrCast(&pq), @ptrCast(&pb), @ptrCast(&pti), @ptrCast(&pqa), @ptrCast(&paa), @ptrCast(&pnc), @ptrCast(&pm) };
                 cu.checkCu(cu.cuLaunchKernel(self.mk.build_T_inv_and_QA, NC, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "build_T_inv");
-            }
-            // `A_sc = diag(beta) * A`, `U_sc = diag(beta) * U`
-            {
-                var pa = d_A_l;
-                var pb = d_A_l;
-                var pbt = d_beta_l;
-                var po = d_A_sc;
-                var pt = T;
-                var pm = M;
-                var psub: u32 = 0;
-                var args = [_]*anyopaque{ @ptrCast(&pa), @ptrCast(&pb), @ptrCast(&pbt), @ptrCast(&po), @ptrCast(&pt), @ptrCast(&pm), @ptrCast(&psub) };
-                cu.checkCu(cu.cuLaunchKernel(self.mk.scale_sub_f32, (T * M + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "A_sc");
-            }
-            {
-                var pa = d_U_l;
-                var pb = d_U_l;
-                var pbt = d_beta_l;
-                var po = d_U_sc;
-                var pt = T;
-                var pd = D;
-                var psub: u32 = 0;
-                var args = [_]*anyopaque{ @ptrCast(&pa), @ptrCast(&pb), @ptrCast(&pbt), @ptrCast(&po), @ptrCast(&pt), @ptrCast(&pd), @ptrCast(&psub) };
-                cu.checkCu(cu.cuLaunchKernel(self.mk.scale_sub_f32, (T * D + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "U_sc");
             }
             const st_32d: usize = 32 * d_usz;
             const st_32m: usize = 32 * m_usz;
@@ -794,9 +774,9 @@ pub const MslotModel = struct {
                     var pC = C;
                     var pD = D;
                     var pM = pk_M;
-                    var pnc = pk_ctas;
-                    var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pks), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&piq), @ptrCast(&pwq), @ptrCast(&pbt), @ptrCast(&pdY), @ptrCast(&pH), @ptrCast(&pdH), @ptrCast(&pdU), @ptrCast(&ppq), @ptrCast(&ppa), @ptrCast(&ppb), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM), @ptrCast(&pnc) };
-                    cu.checkCu(cu.cuLaunchKernel(self.mk.pk_sparse_bwd, pk_ctas, B, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_bwd");
+                    var pTtot = T;
+                    var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pks), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&piq), @ptrCast(&pwq), @ptrCast(&pbt), @ptrCast(&pdY), @ptrCast(&pH), @ptrCast(&pdH), @ptrCast(&pdU), @ptrCast(&ppq), @ptrCast(&ppa), @ptrCast(&ppb), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM), @ptrCast(&pTtot) };
+                    cu.checkCu(cu.cuLaunchKernel(self.mk.pk_sparse_bwd, pk_ctas, B, 1, 128, 1, 1, 0, eng.stream, &args, null), "pk_bwd");
                 }
                 {
                     var pU = d_U_l;
@@ -809,7 +789,7 @@ pub const MslotModel = struct {
                     var pD = D;
                     var pM = pk_M;
                     var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pks), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&pbt), @ptrCast(&pH), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM) };
-                    cu.checkCu(cu.cuLaunchKernel(self.mk.pk_sparse_reapply, pk_ctas, B, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_reapply");
+                    cu.checkCu(cu.cuLaunchKernel(self.mk.pk_sparse_reapply, pk_ctas, B, 1, 128, 1, 1, 0, eng.stream, &args, null), "pk_reapply");
                 }
                 {
                     var pdU = d_dU;

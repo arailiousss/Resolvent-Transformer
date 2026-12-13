@@ -89,10 +89,13 @@ export fn mslot_prep_fwd(
     out_g_f32: [*]addrspace(.global) f32,
     out_a_rstd_f32: [*]addrspace(.global) f32,
     out_q_rstd_f32: [*]addrspace(.global) f32,
+    out_A_sc_f32: [*]addrspace(.global) f32,
+    out_U_sc_f32: [*]addrspace(.global) f32,
     T: u32,
     D: u32,
     M: u32,
     P: u32,
+    emit_scaled: u32,
 ) callconv(.nvptx_kernel) void {
     const tid = tidX();
     const warp = tid >> 5;
@@ -104,9 +107,15 @@ export fn mslot_prep_fwd(
     const u_base = @as(usize, t) * @as(usize, D);
     const m_base = @as(usize, t) * @as(usize, M);
 
+    const g = P_f32[p_base + @as(usize, D + 2 * M)] + b_g_f32[0];
+    const g2 = g * g;
+    const beta = (2.0 * g2) * rcpExactF32(1.0 + g2);
+
     var d: u32 = lane;
     while (d < D) : (d += 32) {
-        out_U_f32[u_base + d] = P_f32[p_base + d];
+        const uv = P_f32[p_base + d];
+        out_U_f32[u_base + d] = uv;
+        if (emit_scaled != 0) out_U_sc_f32[u_base + d] = uv * beta;
     }
 
     var a_sq: f32 = 0.0;
@@ -118,7 +127,9 @@ export fn mslot_prep_fwd(
     const a_rstd = rsqrtExactF32(warpSumF32(a_sq) + L2_EPS);
     m = lane;
     while (m < M) : (m += 32) {
-        out_A_f32[m_base + m] = P_f32[p_base + @as(usize, D) + m] * a_rstd;
+        const an = P_f32[p_base + @as(usize, D) + m] * a_rstd;
+        out_A_f32[m_base + m] = an;
+        if (emit_scaled != 0) out_A_sc_f32[m_base + m] = an * beta;
     }
 
     var q_sq: f32 = 0.0;
@@ -134,10 +145,8 @@ export fn mslot_prep_fwd(
     }
 
     if (lane == 0) {
-        const g = P_f32[p_base + @as(usize, D + 2 * M)] + b_g_f32[0];
-        const g2 = g * g;
         out_g_f32[t] = g;
-        out_beta_f32[t] = (2.0 * g2) * rcpExactF32(1.0 + g2);
+        out_beta_f32[t] = beta;
         out_a_rstd_f32[t] = a_rstd;
         out_q_rstd_f32[t] = q_rstd;
     }

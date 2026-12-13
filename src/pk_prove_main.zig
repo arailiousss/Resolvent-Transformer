@@ -353,7 +353,7 @@ pub fn main(init: std.process.Init) !void {
         const M: u32 = D * D;
         const C: u32 = 16;
         const T: u32 = C;
-        const n_ctas: u32 = D / 8;
+        const n_ctas: u32 = D / 4;
 
         var prng = std.Random.DefaultPrng.init(0x2026_1213);
         const rng = prng.random();
@@ -461,7 +461,7 @@ pub fn main(init: std.process.Init) !void {
             var pD = D;
             var pM = M;
             var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&piq), @ptrCast(&pwq), @ptrCast(&pbt), @ptrCast(&pH), @ptrCast(&pk_o), @ptrCast(&pY), @ptrCast(&pYb), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM) };
-            cu.checkCu(cu.cuLaunchKernel(pk.sparse_fwd, n_ctas, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_fwd");
+            cu.checkCu(cu.cuLaunchKernel(pk.sparse_fwd, n_ctas, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "pk_fwd");
         }
 
         eng.sync();
@@ -490,9 +490,9 @@ pub fn main(init: std.process.Init) !void {
             var pC = C;
             var pD = D;
             var pM = M;
-            var pnc = n_ctas;
-            var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pks), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&piq), @ptrCast(&pwq), @ptrCast(&pbt), @ptrCast(&pdY), @ptrCast(&pH), @ptrCast(&pdH), @ptrCast(&pdU), @ptrCast(&ppq), @ptrCast(&ppa), @ptrCast(&ppb), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM), @ptrCast(&pnc) };
-            cu.checkCu(cu.cuLaunchKernel(pk.sparse_bwd, n_ctas, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_bwd");
+            var pTtot = T;
+            var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pks), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&piq), @ptrCast(&pwq), @ptrCast(&pbt), @ptrCast(&pdY), @ptrCast(&pH), @ptrCast(&pdH), @ptrCast(&pdU), @ptrCast(&ppq), @ptrCast(&ppa), @ptrCast(&ppb), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM), @ptrCast(&pTtot) };
+            cu.checkCu(cu.cuLaunchKernel(pk.sparse_bwd, n_ctas, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "pk_bwd");
         }
         {
             var pU = d_U;
@@ -505,7 +505,7 @@ pub fn main(init: std.process.Init) !void {
             var pD = D;
             var pM = M;
             var args = [_]*anyopaque{ @ptrCast(&pU), @ptrCast(&pks), @ptrCast(&pia), @ptrCast(&pwa), @ptrCast(&pbt), @ptrCast(&pH), @ptrCast(&pC), @ptrCast(&pD), @ptrCast(&pM) };
-            cu.checkCu(cu.cuLaunchKernel(pk.sparse_reapply, n_ctas, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "pk_reapply");
+            cu.checkCu(cu.cuLaunchKernel(pk.sparse_reapply, n_ctas, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "pk_reapply");
         }
         {
             var pdU = d_dU;

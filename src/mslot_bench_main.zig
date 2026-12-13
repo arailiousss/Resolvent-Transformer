@@ -573,11 +573,14 @@ const MslotGpuModel = struct {
                 var p_g = d_g_l;
                 var p_ar = d_ars_l;
                 var p_qr = d_qrs_l;
+                var p_asc: cu.CUdeviceptr = 0;
+                var p_usc: cu.CUdeviceptr = 0;
                 var p_t = T;
                 var p_d = D;
                 var p_m = M;
                 var p_P = P;
-                var args = [_]*anyopaque{ @ptrCast(&p_p), @ptrCast(&p_bg), @ptrCast(&p_u), @ptrCast(&p_a), @ptrCast(&p_q), @ptrCast(&p_b), @ptrCast(&p_g), @ptrCast(&p_ar), @ptrCast(&p_qr), @ptrCast(&p_t), @ptrCast(&p_d), @ptrCast(&p_m), @ptrCast(&p_P) };
+                var p_es: u32 = 0;
+                var args = [_]*anyopaque{ @ptrCast(&p_p), @ptrCast(&p_bg), @ptrCast(&p_u), @ptrCast(&p_a), @ptrCast(&p_q), @ptrCast(&p_b), @ptrCast(&p_g), @ptrCast(&p_ar), @ptrCast(&p_qr), @ptrCast(&p_asc), @ptrCast(&p_usc), @ptrCast(&p_t), @ptrCast(&p_d), @ptrCast(&p_m), @ptrCast(&p_P), @ptrCast(&p_es) };
                 cu.checkCu(cu.cuLaunchKernel(mk.prep_fwd, (T + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "prep_fwd");
             }
 
