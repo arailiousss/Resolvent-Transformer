@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const mg = @import("model_gpu.zig");
+const mslot = @import("mslot_model.zig");
 const cu = mg.cu;
 
 extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*std.c.FILE;
@@ -477,7 +478,7 @@ const FivePillarEval = struct {
 
 fn evaluateFivePillarsZeroLeakageGpu(
     eng: *mg.GpuEngineV6,
-    model: *const mg.GpuModelV6,
+    model: anytype,
     eval_5pillar_u8: []const u8,
     C_eval: u32,
     bytes_per_split: usize,
@@ -495,7 +496,7 @@ fn evaluateFivePillarsZeroLeakageGpu(
     const mark = eng.work_arena.mark();
     defer eng.work_arena.resetTo(mark);
 
-    const n_h = @as(usize, model.layout.L) * @as(usize, B_PIL) * @as(usize, model.layout.D);
+    const n_h = model.stateFloatsPerBatch() * @as(usize, B_PIL);
     const d_eval_h = eng.work_arena.alloc(n_h * @sizeOf(f32));
     model.forkLiveStateToEvalBatchGpu(eng, d_eval_h, B_PIL);
 
@@ -792,7 +793,7 @@ const RecedingHorizonOodRuler = struct {
     fn evaluateZeroLeakageGpu(
         self: *RecedingHorizonOodRuler,
         eng: *mg.GpuEngineV6,
-        model: *const mg.GpuModelV6,
+        model: anytype,
         clock: *const ExactMinuteClock,
         C_eval: u32,
     ) RecedingHorizonOodEval {
@@ -836,7 +837,7 @@ const RecedingHorizonOodRuler = struct {
             const mark = eng.work_arena.mark();
             defer eng.work_arena.resetTo(mark);
 
-            const n_h = @as(usize, model.layout.L) * b_cur * @as(usize, model.layout.D);
+            const n_h = model.stateFloatsPerBatch() * b_cur;
             const d_eval_h = eng.work_arena.alloc(n_h * @sizeOf(f32));
             model.forkLiveStateToEvalBatchGpu(eng, d_eval_h, b_u32);
 
@@ -1110,6 +1111,7 @@ pub fn main(init: std.process.Init) !void {
     var ood_sub_stride: usize = 4;
     var max_steps: u64 = 0;
     var max_wall_secs: f64 = 0.0;
+    var alt_m: u32 = 0;
 
     var args_it = try init.minimal.args.iterateAllocator(gpa);
     defer args_it.deinit();
@@ -1175,6 +1177,8 @@ pub fn main(init: std.process.Init) !void {
             max_steps = try std.fmt.parseInt(u64, args_it.next() orelse return error.MissingArg, 10);
         } else if (std.mem.eql(u8, arg, "--max-wall-secs")) {
             max_wall_secs = try std.fmt.parseFloat(f64, args_it.next() orelse return error.MissingArg);
+        } else if (std.mem.eql(u8, arg, "--alt-m")) {
+            alt_m = try std.fmt.parseInt(u32, args_it.next() orelse return error.MissingArg, 10);
         } else {
             std.debug.print("Unknown argument: {s}\n", .{arg});
             return error.UnknownArg;
@@ -1194,6 +1198,110 @@ pub fn main(init: std.process.Init) !void {
     defer clock.deinit(gpa);
     const eval_mm = try MmapFile.openReadOnly(gpa, eval_bin_path);
     defer eval_mm.deinit();
+
+    if (alt_m > 0) {
+        const m_lay = mslot.MslotLayout.compute(D, L, alt_m);
+        const perm_m = m_lay.n_total * 20 + @as(usize, L) * @as(usize, alt_m) * @as(usize, D) * 8 + 64 * 1024 * 1024;
+        const work_m: usize = 1536 * 1024 * 1024;
+        var eng_m = mg.GpuEngineV6.init(perm_m, work_m);
+        defer eng_m.deinit();
+        var mod_m = try mslot.MslotModel.init(&eng_m, gpa, D, L, alt_m, seed);
+        try ensureDirExists(ckpt_dir);
+        std.debug.print(
+            "[RESOLVENT ALT-M BORN] {s} | Alt(M=1 -> M={d}) D={d}, L={d} | Params={d} ({d:.2}M) | Batch={d} B | LR={e:.2} WD={d:.3}\n",
+            .{ eng_m.gpuNameSlice(), alt_m, D, L, m_lay.n_total, @as(f64, @floatFromInt(m_lay.n_total)) / 1.0e6, batch_bytes, lr, wd },
+        );
+        const C_EVAL_M: u32 = 256;
+        var ood_m = try RecedingHorizonOodRuler.initFromClock(gpa, &clock, C_EVAL_M, ood_chunks_per_probe, ood_sub_stride);
+        defer ood_m.deinit(gpa);
+        var ev_m = evaluateFivePillarsZeroLeakageGpu(&eng_m, &mod_m, eval_mm.slice(), C_EVAL_M, eval_bytes_per_split);
+        var fev_m = ood_m.evaluateZeroLeakageGpu(&eng_m, &mod_m, &clock, C_EVAL_M);
+        std.debug.print("[EVAL step=0] Core4={d:.4} BPB | mm={d:.4} zig={d:.4} sqlite={d:.4} classics={d:.4} rust={d:.4} ({d:.1} ms)\n", .{ ev_m.core4_bpb, ev_m.pillars_bpb[0], ev_m.pillars_bpb[2], ev_m.pillars_bpb[3], ev_m.pillars_bpb[1], ev_m.pillars_bpb[4], ev_m.eval_ms });
+        printRecedingHorizonOodSummary(0, &clock, fev_m);
+        appendEvalJsonlLog(ckpt_dir, &clock, "birth", ev_m, fev_m);
+
+        const seq_m = try gpa.alloc(i16, MAX_LAUNCH_TOKENS);
+        defer gpa.free(seq_m);
+        const tgt_m = try gpa.alloc(i32, MAX_LAUNCH_TOKENS);
+        defer gpa.free(tgt_m);
+        var rch_m: [MAX_CHANNELS]ReadyChan = undefined;
+        var t_seg_m = mg.monotonicNowNs();
+        var win_ns_m: u64 = 0;
+        var win_b_m: usize = 0;
+
+        while (!g_stop_requested.load(.acquire)) {
+            if (max_steps > 0 and clock.step >= max_steps) break;
+            var sv: usize = 0;
+            var lbr: usize = 0;
+            var eof_m = false;
+            while (sv < batch_bytes) {
+                const nr = clock.gatherReadyChannels(&rch_m, MAX_CHANNELS);
+                if (nr == 0) {
+                    eof_m = true;
+                    break;
+                }
+                lbr = nr;
+                for (0..nr) |b| {
+                    if (sv >= batch_bytes) break;
+                    const rc = rch_m[b];
+                    const take = @min(rc.rem_bytes - 1, batch_bytes - sv);
+                    if (take == 0) continue;
+                    const s = &clock.streams[rc.stream_idx];
+                    if (rc.is_ml) {
+                        const sl = s.m_mm.slice();
+                        for (0..take) |t| {
+                            seq_m[sv + t] = sl[s.m_cur + t];
+                            tgt_m[sv + t] = sl[s.m_cur + t + 1];
+                        }
+                        s.m_cur += take;
+                        clock.tot_ml_bytes += take;
+                    } else {
+                        const sl = s.k_mm.slice();
+                        for (0..take) |t| {
+                            seq_m[sv + t] = sl[s.k_cur + t];
+                            tgt_m[sv + t] = sl[s.k_cur + t + 1];
+                        }
+                        s.k_cur += take;
+                        clock.tot_code_bytes += take;
+                    }
+                    sv += take;
+                }
+            }
+            if (sv == 0) break;
+            const ns_m = clock.step + 1;
+            const nlog = (log_every > 0 and (ns_m % log_every) == 0) or ns_m == 1 or eof_m;
+            const wf: f32 = if (warmup_steps == 0) 1.0 else @min(@as(f32, 1.0), @as(f32, @floatFromInt(mod_m.opt_step + 1)) / @as(f32, @floatFromInt(warmup_steps)));
+            const tel_m = mod_m.stepTrainSinglePipeAsyncGpu(&eng_m, seq_m[0..sv], tgt_m[0..sv], lr * wf, 0.9, 0.999, 1.0e-8, wd, grad_clip, nlog);
+            clock.step = ns_m;
+            win_b_m += sv;
+            if (nlog) {
+                const now = mg.monotonicNowNs();
+                win_ns_m += (now - t_seg_m);
+                const kbs = (@as(f64, @floatFromInt(win_b_m)) / 1000.0) / @max(1.0e-9, @as(f64, @floatFromInt(win_ns_m)) * 1.0e-9);
+                win_b_m = 0;
+                win_ns_m = 0;
+                t_seg_m = mg.monotonicNowNs();
+                var ub: [16]u8 = undefined;
+                const us = if (clock.has_u_cur) formatUnixMinuteUtc(clock.u_cur, &ub) else "birth";
+                std.debug.print("[step={d}] UTC={s} | ingested={d:.2} MB | train_bpb={d:.4} (ema={d:.4}) | gnorm={d:.3} | {d:.1} KB/s\n", .{ clock.step, us, @as(f64, @floatFromInt(clock.tot_code_bytes + clock.tot_ml_bytes)) / 1.0e6, tel_m.step_bpb, tel_m.ema_bpb, tel_m.grad_norm, kbs });
+            }
+            if (eval_every > 0 and (clock.step % eval_every) == 0) {
+                eng_m.sync();
+                win_ns_m += (mg.monotonicNowNs() - t_seg_m);
+                ev_m = evaluateFivePillarsZeroLeakageGpu(&eng_m, &mod_m, eval_mm.slice(), C_EVAL_M, eval_bytes_per_split);
+                fev_m = ood_m.evaluateZeroLeakageGpu(&eng_m, &mod_m, &clock, C_EVAL_M);
+                std.debug.print("[EVAL step={d}] Core4={d:.4} BPB | mm={d:.4} zig={d:.4} sqlite={d:.4} classics={d:.4} rust={d:.4} ({d:.1} ms)\n", .{ clock.step, ev_m.core4_bpb, ev_m.pillars_bpb[0], ev_m.pillars_bpb[2], ev_m.pillars_bpb[3], ev_m.pillars_bpb[1], ev_m.pillars_bpb[4], ev_m.eval_ms });
+                printRecedingHorizonOodSummary(clock.step, &clock, fev_m);
+                var ub: [16]u8 = undefined;
+                const us = if (clock.has_u_cur) formatUnixMinuteUtc(clock.u_cur, &ub) else "birth";
+                appendEvalJsonlLog(ckpt_dir, &clock, us, ev_m, fev_m);
+                eng_m.sync();
+                t_seg_m = mg.monotonicNowNs();
+            }
+            if (eof_m) break;
+        }
+        return;
+    }
 
     const layout = mg.ParamLayout.compute(D, L);
     // Strictly ONE indivisible, never-resetting living state `L.h` (`[1, L, D]` = `2 KiB` at `D=256, L=2`!):

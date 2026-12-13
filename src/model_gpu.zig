@@ -750,6 +750,10 @@ pub const GpuModelV6 = struct {
         cu.checkCu(cu.cuMemsetD32Async(self.d_grad_f32, 0, self.layout.n_total, eng.stream), "zeroGrads");
     }
 
+    pub inline fn stateFloatsPerBatch(self: *const GpuModelV6) usize {
+        return @as(usize, self.layout.L) * @as(usize, self.layout.D);
+    }
+
     pub inline fn ptrWF32(self: *const GpuModelV6, off: usize) cu.CUdeviceptr {
         return self.d_W_f32 + off * @sizeOf(f32);
     }

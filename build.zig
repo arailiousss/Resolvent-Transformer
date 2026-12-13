@@ -27,6 +27,25 @@ pub fn build(b: *std.Build) void {
     assemble_cubin.addArg("-o");
     const cubin_file = assemble_cubin.addOutputFileArg("resolvent_sm120a.cubin");
 
+    const emit_mslot_ptx = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build-obj",
+        "-target",
+        "nvptx64-cuda",
+        "-mcpu",
+        "sm_120a",
+        "-O",
+        "ReleaseFast",
+        "-fno-emit-bin",
+    });
+    emit_mslot_ptx.addFileArg(b.path("src/kernels_mslot_sm120a.zig"));
+    const mslot_ptx_file = emit_mslot_ptx.addPrefixedOutputFileArg("-femit-asm=", "mslot_sm120a.ptx");
+
+    const assemble_mslot_cubin = b.addSystemCommand(&.{ "vendor/cuda/ptxas", "-arch=sm_120a", "-O3" });
+    assemble_mslot_cubin.addFileArg(mslot_ptx_file);
+    assemble_mslot_cubin.addArg("-o");
+    const mslot_cubin_file = assemble_mslot_cubin.addOutputFileArg("mslot_sm120a.cubin");
+
     const addCudaDeps = struct {
         fn apply(mod: *std.Build.Module, cubin: std.Build.LazyPath, ptx: std.Build.LazyPath) void {
             mod.addAnonymousImport("resolvent_sm120a_cubin", .{ .root_source_file = cubin });
@@ -85,6 +104,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     addCudaDeps(train_mod, cubin_file, ptx_file);
+    train_mod.addAnonymousImport("mslot_sm120a_cubin", .{ .root_source_file = mslot_cubin_file });
 
     const train_exe = b.addExecutable(.{
         .name = "resolvent-train",
@@ -140,4 +160,21 @@ pub fn build(b: *std.Build) void {
     run_probes.addPassthruArgs();
     const probes_step = b.step("probes", "Run 6-probe mechanistic expressivity benchmark suite on RTX 5090");
     probes_step.dependOn(&run_probes.step);
+
+    // 6. `resolvent-mslot`: Uniform M-Slot Householder Resolvent (`H in R^{M x D}`) FP64 Proof + 6-Probe Suite
+    const mslot_mod = b.createModule(.{
+        .root_source_file = b.path("src/mslot_bench_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addCudaDeps(mslot_mod, cubin_file, ptx_file);
+    mslot_mod.addAnonymousImport("mslot_sm120a_cubin", .{ .root_source_file = mslot_cubin_file });
+
+    const mslot_exe = b.addExecutable(.{
+        .name = "resolvent-mslot",
+        .root_module = mslot_mod,
+    });
+    const install_mslot = b.addInstallArtifact(mslot_exe, .{});
+    b.getInstallStep().dependOn(&install_mslot.step);
 }

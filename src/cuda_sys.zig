@@ -127,6 +127,85 @@ pub extern "c" fn cublasGemmEx(
     algo: c_int,
 ) cublasStatus_t;
 
+pub extern "c" fn cublasGemmStridedBatchedEx(
+    handle: cublasHandle_t,
+    transa: c_int,
+    transb: c_int,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: *const anyopaque,
+    A: CUdeviceptr,
+    Atype: c_int,
+    lda: c_int,
+    strideA: c_longlong,
+    B: CUdeviceptr,
+    Btype: c_int,
+    ldb: c_int,
+    strideB: c_longlong,
+    beta: *const anyopaque,
+    C: CUdeviceptr,
+    Ctype: c_int,
+    ldc: c_int,
+    strideC: c_longlong,
+    batchCount: c_int,
+    computeType: c_int,
+    algo: c_int,
+) cublasStatus_t;
+
+pub inline fn gemmStridedBatchedRowMajor(
+    blas: cublasHandle_t,
+    opA_row: c_int,
+    opB_row: c_int,
+    m: u32,
+    n: u32,
+    k: u32,
+    alpha: f32,
+    d_A: CUdeviceptr,
+    typeA: c_int,
+    strideA: usize,
+    d_B: CUdeviceptr,
+    typeB: c_int,
+    strideB: usize,
+    beta: f32,
+    d_C: CUdeviceptr,
+    typeC: c_int,
+    strideC: usize,
+    batch_count: u32,
+) void {
+    var al = alpha;
+    var be = beta;
+    const lda: c_int = @intCast(if (opA_row == CUBLAS_OP_N) k else m);
+    const ldb: c_int = @intCast(if (opB_row == CUBLAS_OP_N) n else k);
+    const ldc: c_int = @intCast(n);
+    const rc = cublasGemmStridedBatchedEx(
+        blas,
+        opB_row,
+        opA_row,
+        @intCast(n),
+        @intCast(m),
+        @intCast(k),
+        @ptrCast(&al),
+        d_B,
+        typeB,
+        ldb,
+        @intCast(strideB),
+        d_A,
+        typeA,
+        lda,
+        @intCast(strideA),
+        @ptrCast(&be),
+        d_C,
+        typeC,
+        ldc,
+        @intCast(strideC),
+        @intCast(batch_count),
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+    );
+    checkCu(rc, "cublasGemmStridedBatchedEx");
+}
+
 pub inline fn checkCu(rc: c_int, comptime label: []const u8) void {
     if (rc != 0) std.debug.panic("CUDA/cuBLAS error in {s}: rc={d}", .{ label, rc });
 }
