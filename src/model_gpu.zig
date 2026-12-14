@@ -663,8 +663,13 @@ pub const GpuEngineV6 = struct {
     }
 
     pub fn pinPersistentInL2(self: *const GpuEngineV6) usize {
-        _ = cu.pinRegionInL2Sram(self.dev, self.wgrad_stream, self.perm_arena.base, self.perm_arena.offset);
-        return cu.pinRegionInL2Sram(self.dev, self.stream, self.perm_arena.base, self.perm_arena.offset);
+        return self.pinPersistentRangeInL2(self.perm_arena.offset);
+    }
+
+    pub fn pinPersistentRangeInL2(self: *const GpuEngineV6, max_bytes: usize) usize {
+        const bytes = @min(self.perm_arena.offset, max_bytes);
+        _ = cu.pinRegionInL2Sram(self.dev, self.wgrad_stream, self.perm_arena.base, bytes);
+        return cu.pinRegionInL2Sram(self.dev, self.stream, self.perm_arena.base, bytes);
     }
 };
 

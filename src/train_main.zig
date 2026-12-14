@@ -1221,10 +1221,12 @@ pub fn main(init: std.process.Init) !void {
     defer eval_mm.deinit();
 
     if (alt_m > 0) {
-        const m_lay = mslot.MslotLayout.computeWithPk(D, L, alt_m, pk_layer);
+        const tight_2d = (opt_kind == .muon);
+        const m_lay = mslot.MslotLayout.computeFull(D, L, alt_m, pk_layer, tight_2d);
         const bytes_per_param_m: usize = if (opt_kind == .resolvent_adam or opt_kind == .muon) 14 else 18;
         const pk_st_bytes: usize = if (pk_layer != null) @as(usize, D) * @as(usize, D) * @as(usize, D) * 4 else 0;
-        const perm_m = m_lay.n_total * bytes_per_param_m + m_lay.resolventAdamState().n_floats * 4 + @as(usize, L) * @as(usize, alt_m) * @as(usize, D) * 8 + pk_st_bytes + 64 * 1024 * 1024;
+        const state_bytes_m: usize = @as(usize, L) * @as(usize, alt_m) * @as(usize, D) * 4 + pk_st_bytes;
+        const perm_m = m_lay.n_total * bytes_per_param_m + m_lay.resolventAdamState().n_floats * 4 + state_bytes_m * 2 + 64 * 1024 * 1024;
         const max_t_m: usize = @max(MAX_LAUNCH_TOKENS, @as(usize, 8192));
         const nc_m: usize = (max_t_m + 31) / 32;
         const est_work_m: usize =
@@ -1244,7 +1246,9 @@ pub fn main(init: std.process.Init) !void {
         mod_m.quat_2d = quat_2d;
         mod_m.dendritic = dendritic;
         const perm_mib_m = @as(f64, @floatFromInt(eng_m.perm_arena.offset)) / (1024.0 * 1024.0);
-        const pinned_mib_m = @as(f64, @floatFromInt(eng_m.pinPersistentInL2())) / (1024.0 * 1024.0);
+        // Pin hot BF16 weights + live state in L2 SRAM (leaves remaining L2 free for Q2D A_tree & activations at D=1024!)
+        const hot_l2_bytes = m_lay.n_decay * @sizeOf(u16) + state_bytes_m;
+        const pinned_mib_m = @as(f64, @floatFromInt(eng_m.pinPersistentRangeInL2(hot_l2_bytes))) / (1024.0 * 1024.0);
 
         if (!eval_only) try ensureDirExists(ckpt_dir);
         try checkOrWriteOptimizerTag(ckpt_dir, opt_kind, resume_ckpt, eval_only);

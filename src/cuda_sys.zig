@@ -268,6 +268,56 @@ pub inline fn gemmStridedBatchedRowMajorTF32(
     checkCu(rc, "cublasGemmStridedBatchedEx(TF32)");
 }
 
+pub inline fn gemmStridedBatchedRowMajorBF16Fast(
+    blas: cublasHandle_t,
+    opA_row: c_int,
+    opB_row: c_int,
+    m: u32,
+    n: u32,
+    k: u32,
+    alpha: f32,
+    d_A: CUdeviceptr,
+    strideA: usize,
+    d_B: CUdeviceptr,
+    strideB: usize,
+    beta: f32,
+    d_C: CUdeviceptr,
+    strideC: usize,
+    batch_count: u32,
+) void {
+    var al = alpha;
+    var be = beta;
+    const lda: c_int = @intCast(if (opA_row == CUBLAS_OP_N) k else m);
+    const ldb: c_int = @intCast(if (opB_row == CUBLAS_OP_N) n else k);
+    const ldc: c_int = @intCast(n);
+    const rc = cublasGemmStridedBatchedEx(
+        blas,
+        opB_row,
+        opA_row,
+        @intCast(n),
+        @intCast(m),
+        @intCast(k),
+        @ptrCast(&al),
+        d_B,
+        CUDA_R_32F,
+        ldb,
+        @intCast(strideB),
+        d_A,
+        CUDA_R_32F,
+        lda,
+        @intCast(strideA),
+        @ptrCast(&be),
+        d_C,
+        CUDA_R_32F,
+        ldc,
+        @intCast(strideC),
+        @intCast(batch_count),
+        CUBLAS_COMPUTE_32F_FAST_16BF,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+    );
+    checkCu(rc, "cublasGemmStridedBatchedEx(FAST_16BF)");
+}
+
 pub inline fn checkCu(rc: c_int, comptime label: []const u8) void {
     if (rc != 0) std.debug.panic("CUDA/cuBLAS error in {s}: rc={d}", .{ label, rc });
 }
