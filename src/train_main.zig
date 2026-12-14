@@ -1118,6 +1118,7 @@ pub fn main(init: std.process.Init) !void {
     var quat_1d = false;
     var complex_2d = false;
     var quat_2d = false;
+    var dendritic = false;
 
     var args_it = try init.minimal.args.iterateAllocator(gpa);
     defer args_it.deinit();
@@ -1195,6 +1196,8 @@ pub fn main(init: std.process.Init) !void {
             complex_2d = true;
         } else if (std.mem.eql(u8, arg, "--quat-2d")) {
             quat_2d = true;
+        } else if (std.mem.eql(u8, arg, "--dendritic")) {
+            dendritic = true;
         } else {
             std.debug.print("Unknown argument: {s}\n", .{arg});
             return error.UnknownArg;
@@ -1236,6 +1239,7 @@ pub fn main(init: std.process.Init) !void {
         mod_m.quat_1d = quat_1d;
         mod_m.complex_2d = complex_2d;
         mod_m.quat_2d = quat_2d;
+        mod_m.dendritic = dendritic;
         const perm_mib_m = @as(f64, @floatFromInt(eng_m.perm_arena.offset)) / (1024.0 * 1024.0);
         const pinned_mib_m = @as(f64, @floatFromInt(eng_m.pinPersistentInL2())) / (1024.0 * 1024.0);
 

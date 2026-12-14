@@ -51,6 +51,9 @@ const PkKernels = struct {
     q2d_planar_interleave: cu.CUfunction = null,
     q2d_mask_dQA_dAA: cu.CUfunction = null,
     q2d_chunk_prep_bwd: cu.CUfunction = null,
+    dendritic_1d_fwd: cu.CUfunction = null,
+    dendritic_1d_bwd_dy: cu.CUfunction = null,
+    dendritic_1d_add_du_bf16: cu.CUfunction = null,
 
     fn init() PkKernels {
         var self = PkKernels{};
@@ -92,6 +95,9 @@ const PkKernels = struct {
         cu.checkCu(cu.cuModuleGetFunction(&self.q2d_planar_interleave, self.cmod, "q2d_planar_interleave"), "get q2d_planar_interleave");
         cu.checkCu(cu.cuModuleGetFunction(&self.q2d_mask_dQA_dAA, self.cmod, "q2d_mask_dQA_dAA"), "get q2d_mask_dQA_dAA");
         cu.checkCu(cu.cuModuleGetFunction(&self.q2d_chunk_prep_bwd, self.cmod, "q2d_chunk_prep_bwd"), "get q2d_chunk_prep_bwd");
+        cu.checkCu(cu.cuModuleGetFunction(&self.dendritic_1d_fwd, self.cmod, "dendritic_1d_fwd"), "get dendritic_1d_fwd");
+        cu.checkCu(cu.cuModuleGetFunction(&self.dendritic_1d_bwd_dy, self.cmod, "dendritic_1d_bwd_dy"), "get dendritic_1d_bwd_dy");
+        cu.checkCu(cu.cuModuleGetFunction(&self.dendritic_1d_add_du_bf16, self.cmod, "dendritic_1d_add_du_bf16"), "get dendritic_1d_add_du_bf16");
         return self;
     }
 };
@@ -2202,6 +2208,88 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(
             "[Q2D-WY PROFILE D=512 C=4096] prep={d:.3}ms | TinvL={d:.3}ms | gemm_pre={d:.3}ms | scan_fwd={d:.3}ms | gemm_post={d:.3}ms | scan_bwd={d:.3}ms | gemm_bwd={d:.3}ms\n",
             .{ t_acc[0] / rf, t_acc[1] / rf, t_acc[2] / rf, t_acc[3] / rf, t_acc[4] / rf, t_acc[5] / rf, t_acc[6] / rf },
+        );
+    }
+
+    // 9. Prove Dendritic Coincidence (`y = h * (1 + u / (1 + |u|))`) against FP64 finite differences
+    {
+        const T: u32 = 32;
+        const D: u32 = 64;
+        var prng = std.Random.DefaultPrng.init(0x2026_DE4D);
+        const rng = prng.random();
+        const H_f32 = try gpa.alloc(f32, T * D);
+        defer gpa.free(H_f32);
+        const UG_f32 = try gpa.alloc(f32, T * 2 * D);
+        defer gpa.free(UG_f32);
+        const dY_f32 = try gpa.alloc(f32, T * D);
+        defer gpa.free(dY_f32);
+        for (0..H_f32.len) |i| {
+            H_f32[i] = @floatCast(rng.floatNorm(f64));
+            dY_f32[i] = @floatCast(rng.floatNorm(f64));
+        }
+        for (0..UG_f32.len) |i| UG_f32[i] = @floatCast(rng.floatNorm(f64) * 1.5);
+        const mark = eng.work_arena.mark();
+        defer eng.work_arena.resetTo(mark);
+        const d_H = eng.work_arena.alloc(T * D * 4);
+        const d_UG = eng.work_arena.alloc(T * 2 * D * 4);
+        const d_Yb = eng.work_arena.alloc(T * D * 2);
+        const d_dY = eng.work_arena.alloc(T * D * 4);
+        const d_dU = eng.work_arena.alloc(T * D * 4);
+        const d_dUG = eng.work_arena.alloc(T * 2 * D * 2);
+        cu.checkCu(cu.cuMemcpyHtoDAsync_v2(d_H, H_f32.ptr, T * D * 4, eng.stream), "dn_H");
+        cu.checkCu(cu.cuMemcpyHtoDAsync_v2(d_UG, UG_f32.ptr, T * 2 * D * 4, eng.stream), "dn_UG");
+        cu.checkCu(cu.cuMemcpyHtoDAsync_v2(d_dY, dY_f32.ptr, T * D * 4, eng.stream), "dn_dY");
+        cu.checkCu(cu.cuMemsetD8Async(d_dUG, 0, T * 2 * D * 2, eng.stream), "dn_z");
+        {
+            var ph = d_H; var pug = d_UG; var pyb = d_Yb; var pt = T; var pd = D;
+            var args = [_]*anyopaque{ @ptrCast(&ph), @ptrCast(&pug), @ptrCast(&pyb), @ptrCast(&pt), @ptrCast(&pd) };
+            cu.checkCu(cu.cuLaunchKernel(pk.dendritic_1d_fwd, (T * D + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "dn_f");
+        }
+        {
+            var pdy = d_dY; var ph = d_H; var pug = d_UG; var pdu = d_dU; var pt = T; var pd = D;
+            var args = [_]*anyopaque{ @ptrCast(&pdy), @ptrCast(&ph), @ptrCast(&pug), @ptrCast(&pdu), @ptrCast(&pt), @ptrCast(&pd) };
+            cu.checkCu(cu.cuLaunchKernel(pk.dendritic_1d_bwd_dy, (T * D + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "dn_b");
+        }
+        {
+            var pdu = d_dU; var pdug = d_dUG; var pt = T; var pd = D;
+            var args = [_]*anyopaque{ @ptrCast(&pdu), @ptrCast(&pdug), @ptrCast(&pt), @ptrCast(&pd) };
+            cu.checkCu(cu.cuLaunchKernel(pk.dendritic_1d_add_du_bf16, (T * D + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "dn_a");
+        }
+        const Y_b = try gpa.alloc(u16, T * D);
+        defer gpa.free(Y_b);
+        const dH_g = try gpa.alloc(f32, T * D);
+        defer gpa.free(dH_g);
+        const dUG_b = try gpa.alloc(u16, T * 2 * D);
+        defer gpa.free(dUG_b);
+        cu.checkCu(cu.cuMemcpyDtoHAsync_v2(Y_b.ptr, d_Yb, T * D * 2, eng.stream), "dn_rY");
+        cu.checkCu(cu.cuMemcpyDtoHAsync_v2(dH_g.ptr, d_dY, T * D * 4, eng.stream), "dn_rdH");
+        cu.checkCu(cu.cuMemcpyDtoHAsync_v2(dUG_b.ptr, d_dUG, T * 2 * D * 2, eng.stream), "dn_rdU");
+        cu.checkCu(cu.cuStreamSynchronize(eng.stream), "dn_s");
+        var dot_h: f64 = 0.0; var nh_g: f64 = 0.0; var nh_f: f64 = 0.0;
+        var dot_u: f64 = 0.0; var nu_g: f64 = 0.0; var nu_f: f64 = 0.0;
+        var max_y: f64 = 0.0;
+        const eps: f64 = 1.0e-5;
+        for (0..T) |t| {
+            for (0..D) |d| {
+                const idx = t * D + d;
+                const h: f64 = @floatCast(H_f32[idx]);
+                const u: f64 = @floatCast(UG_f32[t * 2 * D + d]);
+                const dy: f64 = @floatCast(dY_f32[idx]);
+                const y_ref = h * (1.0 + u / (1.0 + @abs(u)));
+                max_y = @max(max_y, @abs(y_ref - @as(f64, bf16BitsToF32(Y_b[idx]))));
+                const dh_fd = dy * (1.0 + u / (1.0 + @abs(u)));
+                const y_p = h * (1.0 + (u + eps) / (1.0 + @abs(u + eps)));
+                const y_m = h * (1.0 + (u - eps) / (1.0 + @abs(u - eps)));
+                const du_fd = dy * (y_p - y_m) / (2.0 * eps);
+                const dh_v: f64 = @floatCast(dH_g[idx]);
+                const du_v: f64 = @floatCast(bf16BitsToF32(dUG_b[t * 2 * D + d]));
+                dot_h += dh_v * dh_fd; nh_g += dh_v * dh_v; nh_f += dh_fd * dh_fd;
+                dot_u += du_v * du_fd; nu_g += du_v * du_v; nu_f += du_fd * du_fd;
+            }
+        }
+        std.debug.print(
+            "[DENDRITIC PROOF] T={d} D={d} | max_y_bf16_err={e:.2} | cos(dH)={d:.6} | cos(dU)={d:.6}\n",
+            .{ T, D, max_y, dot_h / (@sqrt(nh_g * nh_f) + 1e-30), dot_u / (@sqrt(nu_g * nu_f) + 1e-30) },
         );
     }
 }

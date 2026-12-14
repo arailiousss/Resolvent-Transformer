@@ -2901,3 +2901,63 @@ export fn q2d_chunk_prep_bwd(
         out_dgw[t4 + 3] = dwz;
     }
 }
+
+// ============================================================================
+// 13. Dendritic Coincidence Readout (`y = h * (1 + u / (1 + |u|))`, 0 params, 0 exp)
+//     Logical AND / VETO / confirmation between persistent memory `h` and input `u`.
+// ============================================================================
+inline fn bf16BitsToF32(bits: u16) f32 {
+    const u32_bits: u32 = @as(u32, bits) << 16;
+    return @bitCast(u32_bits);
+}
+
+export fn dendritic_1d_fwd(
+    H_f32: [*]addrspace(.global) const f32,
+    UG_f32: [*]addrspace(.global) const f32,
+    out_Y_bf16: [*]addrspace(.global) u16,
+    T: u32,
+    D: u32,
+) callconv(.nvptx_kernel) void {
+    const idx = ctaidX() * 256 + tidX();
+    if (idx >= T * D) return;
+    const t = idx / D;
+    const d = idx - t * D;
+    const u = UG_f32[@as(usize, t) * 2 * @as(usize, D) + @as(usize, d)];
+    const inv = rcpExactF32(1.0 + @abs(u));
+    const gate = fmaF32(u, inv, 1.0);
+    out_Y_bf16[idx] = f32ToBf16Bits(H_f32[idx] * gate);
+}
+
+export fn dendritic_1d_bwd_dy(
+    inout_dY_f32: [*]addrspace(.global) f32,
+    H_f32: [*]addrspace(.global) const f32,
+    UG_f32: [*]addrspace(.global) const f32,
+    out_dU_dend: [*]addrspace(.global) f32,
+    T: u32,
+    D: u32,
+) callconv(.nvptx_kernel) void {
+    const idx = ctaidX() * 256 + tidX();
+    if (idx >= T * D) return;
+    const t = idx / D;
+    const d = idx - t * D;
+    const u = UG_f32[@as(usize, t) * 2 * @as(usize, D) + @as(usize, d)];
+    const inv = rcpExactF32(1.0 + @abs(u));
+    const gate = fmaF32(u, inv, 1.0);
+    const dy = inout_dY_f32[idx];
+    out_dU_dend[idx] = dy * H_f32[idx] * (inv * inv);
+    inout_dY_f32[idx] = dy * gate;
+}
+
+export fn dendritic_1d_add_du_bf16(
+    dU_dend: [*]addrspace(.global) const f32,
+    inout_dUG_bf16: [*]addrspace(.global) u16,
+    T: u32,
+    D: u32,
+) callconv(.nvptx_kernel) void {
+    const idx = ctaidX() * 256 + tidX();
+    if (idx >= T * D) return;
+    const t = idx / D;
+    const d = idx - t * D;
+    const ug_idx = @as(usize, t) * 2 * @as(usize, D) + @as(usize, d);
+    inout_dUG_bf16[ug_idx] = f32ToBf16Bits(bf16BitsToF32(inout_dUG_bf16[ug_idx]) + dU_dend[idx]);
+}

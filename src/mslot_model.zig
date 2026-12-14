@@ -66,6 +66,9 @@ pub const MslotKernels = struct {
     q2d_planar_interleave: cu.CUfunction = null,
     q2d_mask_dQA_dAA: cu.CUfunction = null,
     q2d_chunk_prep_bwd: cu.CUfunction = null,
+    dendritic_1d_fwd: cu.CUfunction = null,
+    dendritic_1d_bwd_dy: cu.CUfunction = null,
+    dendritic_1d_add_du_bf16: cu.CUfunction = null,
 
     pub fn init() MslotKernels {
         var self = MslotKernels{};
@@ -113,6 +116,9 @@ pub const MslotKernels = struct {
         cu.checkCu(cu.cuModuleGetFunction(&self.q2d_planar_interleave, self.pk_cmod, "q2d_planar_interleave"), "get q2d_planar_interleave");
         cu.checkCu(cu.cuModuleGetFunction(&self.q2d_mask_dQA_dAA, self.pk_cmod, "q2d_mask_dQA_dAA"), "get q2d_mask_dQA_dAA");
         cu.checkCu(cu.cuModuleGetFunction(&self.q2d_chunk_prep_bwd, self.pk_cmod, "q2d_chunk_prep_bwd"), "get q2d_chunk_prep_bwd");
+        cu.checkCu(cu.cuModuleGetFunction(&self.dendritic_1d_fwd, self.pk_cmod, "dendritic_1d_fwd"), "get dendritic_1d_fwd");
+        cu.checkCu(cu.cuModuleGetFunction(&self.dendritic_1d_bwd_dy, self.pk_cmod, "dendritic_1d_bwd_dy"), "get dendritic_1d_bwd_dy");
+        cu.checkCu(cu.cuModuleGetFunction(&self.dendritic_1d_add_du_bf16, self.pk_cmod, "dendritic_1d_add_du_bf16"), "get dendritic_1d_add_du_bf16");
         return self;
     }
 };
@@ -444,6 +450,7 @@ pub const MslotModel = struct {
     quat_1d: bool = false,
     complex_2d: bool = false,
     quat_2d: bool = false,
+    dendritic: bool = false,
     v_len: usize,
     d_W_f32: cu.CUdeviceptr,
     d_W_bf16: cu.CUdeviceptr,
@@ -946,6 +953,15 @@ pub const MslotModel = struct {
                 for (0..B) |bi| {
                     cu.checkCu(cu.cuMemcpyDtoDAsync_v2(d_st_l + bi * md_bytes, d_h1d_cur + bi * d_usz * @sizeOf(f32), d_usz * @sizeOf(f32), eng.stream), "st h1d");
                 }
+                if (self.dendritic) {
+                    var ph = d_H1_l;
+                    var pug = d_UG_l;
+                    var pyb = d_Yb_l;
+                    var pt = T;
+                    var pd = D;
+                    var args = [_]*anyopaque{ @ptrCast(&ph), @ptrCast(&pug), @ptrCast(&pyb), @ptrCast(&pt), @ptrCast(&pd) };
+                    cu.checkCu(cu.cuLaunchKernel(self.mk.dendritic_1d_fwd, (T * D + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "dend_fwd");
+                }
                 cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, T, D, D, 1.0, d_Yb_l, cu.CUDA_R_16BF, self.ptrWBf16(self.layout.offWOut(l)), cu.CUDA_R_16BF, 0.0, d_proj, cu.CUDA_R_32F);
                 {
                     var pxp = d_X_l;
@@ -1424,6 +1440,16 @@ pub const MslotModel = struct {
                 const d_H1_l = d_H1d_f32 + l_rev * td_f32;
                 const d_hi_l = d_h1d_init + l_rev * bd_bytes;
                 const d_bg_l = self.ptrWF32(self.layout.offBG(l_rev));
+                if (self.dendritic) {
+                    var pdy = d_dY;
+                    var ph = d_H1_l;
+                    var pug = d_UG_l;
+                    var pdu = d_AH0;
+                    var pt = T;
+                    var pd = D;
+                    var args = [_]*anyopaque{ @ptrCast(&pdy), @ptrCast(&ph), @ptrCast(&pug), @ptrCast(&pdu), @ptrCast(&pt), @ptrCast(&pd) };
+                    cu.checkCu(cu.cuLaunchKernel(self.mk.dendritic_1d_bwd_dy, (T * D + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "dend_bwd_dy");
+                }
                 if (self.quat_1d) {
                     const q1d_blks: u32 = ((D >> 2) + 63) / 64;
                     if (c1d_ntc > 1) {
@@ -1578,6 +1604,14 @@ pub const MslotModel = struct {
                         var args = [_]*anyopaque{ @ptrCast(&pp), @ptrCast(&pdst), @ptrCast(&pr), @ptrCast(&pc) };
                         cu.checkCu(cu.cuLaunchKernel(eng.k.reduce_rows_add_f32, (D + 127) / 128, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "1d_rdb");
                     }
+                }
+                if (self.dendritic) {
+                    var pdu = d_AH0;
+                    var pdug = d_dP_bf16;
+                    var pt = T;
+                    var pd = D;
+                    var args = [_]*anyopaque{ @ptrCast(&pdu), @ptrCast(&pdug), @ptrCast(&pt), @ptrCast(&pd) };
+                    cu.checkCu(cu.cuLaunchKernel(self.mk.dendritic_1d_add_du_bf16, (T * D + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "dend_add_du");
                 }
                 cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, 2 * D, D, T, 1.0, d_dP_bf16, cu.CUDA_R_16BF, d_Xn_l, cu.CUDA_R_16BF, 1.0, self.ptrGradF32(self.layout.offWIn(l_rev)), cu.CUDA_R_32F);
                 cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, T, D, 2 * D, 1.0, d_dP_bf16, cu.CUDA_R_16BF, self.ptrWBf16(self.layout.offWIn(l_rev)), cu.CUDA_R_16BF, 0.0, d_dXn, cu.CUDA_R_32F);
