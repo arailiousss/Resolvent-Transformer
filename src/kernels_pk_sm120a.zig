@@ -94,7 +94,7 @@ inline fn smemPtrDb() u32 {
     return asm ("cvt.u32.u64 %[ret], %[p];" : [ret] "=r" (-> u32) : [p] "l" (@intFromPtr(&sm_pk_db)));
 }
 inline fn ldSharedF32(base: u32, idx: u32) f32 {
-    return asm ("ld.shared.f32 %[ret], [%[addr]];" : [ret] "=f" (-> f32) : [addr] "r" (base + idx * 4));
+    return asm volatile ("ld.shared.f32 %[ret], [%[addr]];" : [ret] "=f" (-> f32) : [addr] "r" (base + idx * 4));
 }
 inline fn stSharedF32(base: u32, idx: u32, val: f32) void {
     asm volatile ("st.shared.f32 [%[addr]], %[v];" :: [addr] "r" (base + idx * 4), [v] "f" (val));
@@ -1088,4 +1088,422 @@ export fn complex_1d_reduce_dbg(
         acc += db_part[@as(usize, c) * d_usz + d];
     }
     grad_bg[d] += acc;
+}
+
+// ============================================================================
+// 9. Complex Unitary 2D Householder (`M = 64` slots, `D / 2` complex columns)
+//    `H_t = (I - beta_t a_t a_t^T) H_{t-1} + beta_t a_t u_t^T`, `y_t = q_t^T H_t`
+//    with complex Cayley gate `beta_t = 2(g_t^2 + i*w_t) / (1 + g_t^2 + i*w_t)`.
+//    Holds `H` 100% in registers (`0` H global traffic, `0` H_hist VRAM via exact reverse!).
+// ============================================================================
+var sm_c2d_red: [4 * 64]f32 align(16) addrspace(.shared) = undefined;
+var sm_c2d_red2: [4 * 64]f32 align(16) addrspace(.shared) = undefined;
+var sm_c2d_sc: [4 * 4]f32 align(16) addrspace(.shared) = undefined;
+
+inline fn smemPtrC2d1() u32 {
+    return asm ("cvt.u32.u64 %[ret], %[p];" : [ret] "=r" (-> u32) : [p] "l" (@intFromPtr(&sm_c2d_red)));
+}
+inline fn smemPtrC2d2() u32 {
+    return asm ("cvt.u32.u64 %[ret], %[p];" : [ret] "=r" (-> u32) : [p] "l" (@intFromPtr(&sm_c2d_red2)));
+}
+inline fn smemPtrC2dSc() u32 {
+    return asm ("cvt.u32.u64 %[ret], %[p];" : [ret] "=r" (-> u32) : [p] "l" (@intFromPtr(&sm_c2d_sc)));
+}
+
+export fn c2d_prep_fwd(
+    P_f32: [*]addrspace(.global) const f32,
+    b_g_f32: [*]addrspace(.global) const f32,
+    out_U: [*]addrspace(.global) f32,
+    out_A: [*]addrspace(.global) f32,
+    out_Q: [*]addrspace(.global) f32,
+    out_a_rstd: [*]addrspace(.global) f32,
+    out_q_rstd: [*]addrspace(.global) f32,
+    out_g: [*]addrspace(.global) f32,
+    out_w: [*]addrspace(.global) f32,
+    out_br: [*]addrspace(.global) f32,
+    out_bi: [*]addrspace(.global) f32,
+    T: u32,
+    D: u32,
+    M: u32,
+    P_stride: u32,
+) callconv(.nvptx_kernel) void {
+    const tid = tidX();
+    const warp = tid >> 5;
+    const lane = tid & 31;
+    const t = ctaidX() * 4 + warp;
+    if (t >= T) return;
+
+    const p_base: usize = @as(usize, t) * @as(usize, P_stride);
+    const u_base: usize = @as(usize, t) * @as(usize, D);
+    const m_base: usize = @as(usize, t) * @as(usize, M);
+
+    var d: u32 = lane;
+    while (d < D) : (d += 32) {
+        out_U[u_base + d] = P_f32[p_base + d];
+    }
+
+    var a_sq: f32 = 0.0;
+    var q_sq: f32 = 0.0;
+    var m: u32 = lane;
+    while (m < M) : (m += 32) {
+        const av = P_f32[p_base + D + m];
+        const qv = P_f32[p_base + D + M + m];
+        a_sq = fmaF32(av, av, a_sq);
+        q_sq = fmaF32(qv, qv, q_sq);
+    }
+    const a_rstd = rsqrtExactF32(warpSumF32(a_sq) + L2_EPS);
+    const q_rstd = rsqrtExactF32(warpSumF32(q_sq) + L2_EPS);
+    m = lane;
+    while (m < M) : (m += 32) {
+        out_A[m_base + m] = P_f32[p_base + D + m] * a_rstd;
+        out_Q[m_base + m] = P_f32[p_base + D + M + m] * q_rstd;
+    }
+
+    if (lane == 0) {
+        out_a_rstd[t] = a_rstd;
+        out_q_rstd[t] = q_rstd;
+        const g = P_f32[p_base + D + 2 * M] + b_g_f32[0];
+        const w = P_f32[p_base + D + 2 * M + 1] + b_g_f32[1];
+        const cm = complexCayleyMu(g, w);
+        out_g[t] = g;
+        out_w[t] = w;
+        out_br[t] = 1.0 - cm.mr;
+        out_bi[t] = -cm.mi;
+    }
+}
+
+/// `c2d_fwd`: Holds `H [M=64, 4 complex cols]` in registers (`grid = (D / 8, B, 1)`, `block = (256, 1, 1)`).
+export fn c2d_fwd(
+    U_f32: [*]addrspace(.global) const f32,
+    A_f32: [*]addrspace(.global) const f32,
+    Q_f32: [*]addrspace(.global) const f32,
+    br_f32: [*]addrspace(.global) const f32,
+    bi_f32: [*]addrspace(.global) const f32,
+    H_f32: [*]addrspace(.global) f32,
+    out_k_f32: [*]addrspace(.global) f32,
+    out_Y_f32: [*]addrspace(.global) f32,
+    out_Y_bf16: [*]addrspace(.global) u16,
+    C: u32,
+    D: u32,
+    M: u32,
+) callconv(.nvptx_kernel) void {
+    const tid = tidX();
+    const grp = tid >> 6; // 0..3 (4 complex columns per CTA)
+    const m = tid & 63; // 0..63 (slot index, M == 64)
+    const half_w = (m >> 5); // 0 or 1
+    const lane = m & 31;
+    const k = ctaidX() * 4 + grp;
+    const b = ctaidY();
+    if (2 * k >= D or m >= M) return;
+
+    const d_usz: usize = D;
+    const h_base: usize = @as(usize, b) * @as(usize, M) * d_usz;
+    const t0_b: usize = @as(usize, b) * @as(usize, C);
+    const h_off = h_base + @as(usize, m) * d_usz + 2 * @as(usize, k);
+    const sm_sc = smemPtrC2dSc();
+
+    var hr = H_f32[h_off];
+    var hi = H_f32[h_off + 1];
+
+    var t_loc: u32 = 0;
+    while (t_loc < C) : (t_loc += 1) {
+        const t = t0_b + t_loc;
+        const m_off = t * @as(usize, M) + m;
+        const am = A_f32[m_off];
+        const qm = Q_f32[m_off];
+
+        const kr_w = warpSumF32(am * hr);
+        const ki_w = warpSumF32(am * hi);
+        if (lane == 0) {
+            stSharedF32(sm_sc, grp * 4 + half_w * 2, kr_w);
+            stSharedF32(sm_sc, grp * 4 + half_w * 2 + 1, ki_w);
+        }
+        barSync();
+        const kr = ldSharedF32(sm_sc, grp * 4) + ldSharedF32(sm_sc, grp * 4 + 2);
+        const ki = ldSharedF32(sm_sc, grp * 4 + 1) + ldSharedF32(sm_sc, grp * 4 + 3);
+
+        const td = t * d_usz + 2 * @as(usize, k);
+        const dr = U_f32[td] - kr;
+        const di = U_f32[td + 1] - ki;
+        const br = br_f32[t];
+        const bi = bi_f32[t];
+        const dltr = fmaF32(br, dr, -bi * di);
+        const dlti = fmaF32(br, di, bi * dr);
+
+        hr = fmaF32(am, dltr, hr);
+        hi = fmaF32(am, dlti, hi);
+
+        const yr_w = warpSumF32(qm * hr);
+        const yi_w = warpSumF32(qm * hi);
+        barSync();
+        if (lane == 0) {
+            stSharedF32(sm_sc, grp * 4 + half_w * 2, yr_w);
+            stSharedF32(sm_sc, grp * 4 + half_w * 2 + 1, yi_w);
+        }
+        barSync();
+        if (m == 0) {
+            const yr = ldSharedF32(sm_sc, grp * 4) + ldSharedF32(sm_sc, grp * 4 + 2);
+            const yi = ldSharedF32(sm_sc, grp * 4 + 1) + ldSharedF32(sm_sc, grp * 4 + 3);
+            out_k_f32[td] = kr;
+            out_k_f32[td + 1] = ki;
+            out_Y_f32[td] = yr;
+            out_Y_f32[td + 1] = yi;
+            out_Y_bf16[td] = f32ToBf16Bits(yr);
+            out_Y_bf16[td + 1] = f32ToBf16Bits(yi);
+        }
+        barSync();
+    }
+    H_f32[h_off] = hr;
+    H_f32[h_off + 1] = hi;
+}
+
+/// `c2d_bwd`: Register-resident exact reversible backward (`grid = (D / 8, B, 1)`, `block = (256, 1, 1)`).
+export fn c2d_bwd(
+    U_f32: [*]addrspace(.global) const f32,
+    k_saved: [*]addrspace(.global) const f32,
+    A_f32: [*]addrspace(.global) const f32,
+    Q_f32: [*]addrspace(.global) const f32,
+    br_f32: [*]addrspace(.global) const f32,
+    bi_f32: [*]addrspace(.global) const f32,
+    dY_f32: [*]addrspace(.global) const f32,
+    H_f32: [*]addrspace(.global) f32,
+    out_dU: [*]addrspace(.global) f32,
+    part_dQ: [*]addrspace(.global) f32,
+    part_dA: [*]addrspace(.global) f32,
+    part_dbr: [*]addrspace(.global) f32,
+    part_dbi: [*]addrspace(.global) f32,
+    C: u32,
+    D: u32,
+    M: u32,
+    T_total: u32,
+) callconv(.nvptx_kernel) void {
+    const tid = tidX();
+    const grp = tid >> 6;
+    const m = tid & 63;
+    const half_w = (m >> 5);
+    const lane = m & 31;
+    const cta = ctaidX();
+    const k = cta * 4 + grp;
+    const b = ctaidY();
+    if (2 * k >= D or m >= M) return;
+
+    const d_usz: usize = D;
+    const h_base: usize = @as(usize, b) * @as(usize, M) * d_usz;
+    const t0_b: usize = @as(usize, b) * @as(usize, C);
+    const cta_t_base: usize = @as(usize, cta) * @as(usize, T_total);
+    const h_off = h_base + @as(usize, m) * d_usz + 2 * @as(usize, k);
+    const sm_rq = smemPtrC2d1();
+    const sm_ra = smemPtrC2d2();
+    const sm_sc = smemPtrC2dSc();
+
+    var hr = H_f32[h_off];
+    var hi = H_f32[h_off + 1];
+    var dhr: f32 = 0.0;
+    var dhi: f32 = 0.0;
+
+    var step: u32 = 0;
+    while (step < C) : (step += 1) {
+        const t = t0_b + (C - 1 - step);
+        const td = t * d_usz + 2 * @as(usize, k);
+        const m_off = t * @as(usize, M) + m;
+        const am = A_f32[m_off];
+        const qm = Q_f32[m_off];
+        const dyr = dY_f32[td];
+        const dyi = dY_f32[td + 1];
+
+        dhr = fmaF32(qm, dyr, dhr);
+        dhi = fmaF32(qm, dyi, dhi);
+        stSharedF32(sm_rq, grp * 64 + m, fmaF32(dyr, hr, dyi * hi));
+
+        const dr = U_f32[td] - k_saved[td];
+        const di = U_f32[td + 1] - k_saved[td + 1];
+        const br = br_f32[t];
+        const bi = bi_f32[t];
+        const dltr = fmaF32(br, dr, -bi * di);
+        const dlti = fmaF32(br, di, bi * dr);
+
+        // Exact reverse: `H_{t-1} = H_t - a_m * delta`
+        const hpr = fmaF32(-am, dltr, hr);
+        const hpi = fmaF32(-am, dlti, hi);
+
+        const ddr_w = warpSumF32(am * dhr);
+        const ddi_w = warpSumF32(am * dhi);
+        if (lane == 0) {
+            stSharedF32(sm_sc, grp * 4 + half_w * 2, ddr_w);
+            stSharedF32(sm_sc, grp * 4 + half_w * 2 + 1, ddi_w);
+        }
+        barSync();
+        const ddr = ldSharedF32(sm_sc, grp * 4) + ldSharedF32(sm_sc, grp * 4 + 2);
+        const ddi = ldSharedF32(sm_sc, grp * 4 + 1) + ldSharedF32(sm_sc, grp * 4 + 3);
+
+        // `d_diff = conj(beta) * d_delta`
+        const dur = fmaF32(br, ddr, bi * ddi);
+        const dui = fmaF32(br, ddi, -bi * ddr);
+        const dkr = -dur;
+        const dki = -dui;
+
+        if (m == 0) {
+            out_dU[td] = dur;
+            out_dU[td + 1] = dui;
+        }
+        stSharedF32(sm_ra, grp * 64 + m, fmaF32(dhr, dltr, fmaF32(dhi, dlti, fmaF32(dkr, hpr, dki * hpi))));
+        dhr = fmaF32(am, dkr, dhr);
+        dhi = fmaF32(am, dki, dhi);
+        hr = hpr;
+        hi = hpi;
+        barSync();
+        if (m == 0) {
+            stSharedF32(sm_sc, grp * 2, fmaF32(ddr, dr, ddi * di));
+            stSharedF32(sm_sc, grp * 2 + 1, fmaF32(ddi, dr, -ddr * di));
+        }
+        barSync();
+
+        if (grp == 0) {
+            const p_off = (cta_t_base + t) * @as(usize, M) + m;
+            part_dQ[p_off] = ldSharedF32(sm_rq, m) + ldSharedF32(sm_rq, 64 + m) + ldSharedF32(sm_rq, 128 + m) + ldSharedF32(sm_rq, 192 + m);
+            part_dA[p_off] = ldSharedF32(sm_ra, m) + ldSharedF32(sm_ra, 64 + m) + ldSharedF32(sm_ra, 128 + m) + ldSharedF32(sm_ra, 192 + m);
+            if (m == 0) {
+                part_dbr[cta_t_base + t] = ldSharedF32(sm_sc, 0) + ldSharedF32(sm_sc, 2) + ldSharedF32(sm_sc, 4) + ldSharedF32(sm_sc, 6);
+                part_dbi[cta_t_base + t] = ldSharedF32(sm_sc, 1) + ldSharedF32(sm_sc, 3) + ldSharedF32(sm_sc, 5) + ldSharedF32(sm_sc, 7);
+            }
+        }
+        barSync();
+    }
+    H_f32[h_off] = hr;
+    H_f32[h_off + 1] = hi;
+}
+
+/// `c2d_reapply`: Restores `H_0 -> H_C` in registers (`grid = (D / 8, B, 1)`, `block = (256, 1, 1)`).
+export fn c2d_reapply(
+    U_f32: [*]addrspace(.global) const f32,
+    k_saved: [*]addrspace(.global) const f32,
+    A_f32: [*]addrspace(.global) const f32,
+    br_f32: [*]addrspace(.global) const f32,
+    bi_f32: [*]addrspace(.global) const f32,
+    H_f32: [*]addrspace(.global) f32,
+    C: u32,
+    D: u32,
+    M: u32,
+) callconv(.nvptx_kernel) void {
+    const tid = tidX();
+    const grp = tid >> 6;
+    const m = tid & 63;
+    const k = ctaidX() * 4 + grp;
+    const b = ctaidY();
+    if (2 * k >= D or m >= M) return;
+
+    const d_usz: usize = D;
+    const h_base: usize = @as(usize, b) * @as(usize, M) * d_usz;
+    const t0_b: usize = @as(usize, b) * @as(usize, C);
+    const h_off = h_base + @as(usize, m) * d_usz + 2 * @as(usize, k);
+    var hr = H_f32[h_off];
+    var hi = H_f32[h_off + 1];
+    var t_loc: u32 = 0;
+    while (t_loc < C) : (t_loc += 1) {
+        const t = t0_b + t_loc;
+        const td = t * d_usz + 2 * @as(usize, k);
+        const am = A_f32[t * @as(usize, M) + m];
+        const dr = U_f32[td] - k_saved[td];
+        const di = U_f32[td + 1] - k_saved[td + 1];
+        const br = br_f32[t];
+        const bi = bi_f32[t];
+        hr = fmaF32(am, fmaF32(br, dr, -bi * di), hr);
+        hi = fmaF32(am, fmaF32(br, di, bi * dr), hi);
+    }
+    H_f32[h_off] = hr;
+    H_f32[h_off + 1] = hi;
+}
+
+/// `c2d_prep_bwd`: Reduces `part_dQ`, `part_dA`, `part_dbr`, `part_dbi`, chains unit-L2 & complex Cayley gate,
+/// emits `dP_bf16 [T, P_stride]`, `dg [T]`, `dw [T]`. Launch: `grid = ((T + 3) / 4, 1, 1)`, `block = (128, 1, 1)`.
+export fn c2d_prep_bwd(
+    dU_f32: [*]addrspace(.global) const f32,
+    part_dQ: [*]addrspace(.global) const f32,
+    part_dA: [*]addrspace(.global) const f32,
+    part_dbr: [*]addrspace(.global) const f32,
+    part_dbi: [*]addrspace(.global) const f32,
+    A_f32: [*]addrspace(.global) const f32,
+    Q_f32: [*]addrspace(.global) const f32,
+    a_rstd_f32: [*]addrspace(.global) const f32,
+    q_rstd_f32: [*]addrspace(.global) const f32,
+    g_f32: [*]addrspace(.global) const f32,
+    w_f32: [*]addrspace(.global) const f32,
+    out_dP_bf16: [*]addrspace(.global) u16,
+    out_dg: [*]addrspace(.global) f32,
+    out_dw: [*]addrspace(.global) f32,
+    T: u32,
+    D: u32,
+    M: u32,
+    P_stride: u32,
+    n_ctas: u32,
+) callconv(.nvptx_kernel) void {
+    const tid = tidX();
+    const warp = tid >> 5;
+    const lane = tid & 31;
+    const t = ctaidX() * 4 + warp;
+    if (t >= T) return;
+
+    const p_base: usize = @as(usize, t) * @as(usize, P_stride);
+    const u_base: usize = @as(usize, t) * @as(usize, D);
+    const m_base: usize = @as(usize, t) * @as(usize, M);
+
+    var d: u32 = lane;
+    while (d < D) : (d += 32) {
+        out_dP_bf16[p_base + d] = f32ToBf16Bits(dU_f32[u_base + d]);
+    }
+    var zp: u32 = D + 2 * M + lane;
+    while (zp < P_stride) : (zp += 32) {
+        out_dP_bf16[p_base + zp] = 0;
+    }
+
+    var da0: f32 = 0.0;
+    var da1: f32 = 0.0;
+    var dq0: f32 = 0.0;
+    var dq1: f32 = 0.0;
+    var c: u32 = 0;
+    while (c < n_ctas) : (c += 1) {
+        const off = (@as(usize, c) * @as(usize, T) + @as(usize, t)) * @as(usize, M);
+        da0 += part_dA[off + lane];
+        da1 += part_dA[off + lane + 32];
+        dq0 += part_dQ[off + lane];
+        dq1 += part_dQ[off + lane + 32];
+    }
+    const a0 = A_f32[m_base + lane];
+    const a1 = A_f32[m_base + lane + 32];
+    const dot_a = warpSumF32(fmaF32(da0, a0, da1 * a1));
+    const ars = a_rstd_f32[t];
+    out_dP_bf16[p_base + D + lane] = f32ToBf16Bits(ars * fmaF32(-a0, dot_a, da0));
+    out_dP_bf16[p_base + D + lane + 32] = f32ToBf16Bits(ars * fmaF32(-a1, dot_a, da1));
+
+    const q0 = Q_f32[m_base + lane];
+    const q1 = Q_f32[m_base + lane + 32];
+    const dot_q = warpSumF32(fmaF32(dq0, q0, dq1 * q1));
+    const qrs = q_rstd_f32[t];
+    out_dP_bf16[p_base + D + M + lane] = f32ToBf16Bits(qrs * fmaF32(-q0, dot_q, dq0));
+    out_dP_bf16[p_base + D + M + lane + 32] = f32ToBf16Bits(qrs * fmaF32(-q1, dot_q, dq1));
+
+    if (lane == 0) {
+        var dbr: f32 = 0.0;
+        var dbi: f32 = 0.0;
+        var cc: u32 = 0;
+        while (cc < n_ctas) : (cc += 1) {
+            dbr += part_dbr[@as(usize, cc) * @as(usize, T) + @as(usize, t)];
+            dbi += part_dbi[@as(usize, cc) * @as(usize, T) + @as(usize, t)];
+        }
+        const g = g_f32[t];
+        const w = w_f32[t];
+        const cm = complexCayleyMu(g, w);
+        const inv2 = cm.inv * cm.inv;
+        // `beta = 1 - mu => d(beta)/dz = +2 / (p + i*w)^2`
+        const j_re = 2.0 * (cm.p * cm.p - w * w) * inv2;
+        const j_im = -4.0 * cm.p * w * inv2;
+        const dzr = fmaF32(dbr, j_re, dbi * j_im);
+        const dzi = fmaF32(dbr, -j_im, dbi * j_re);
+        const dg = 2.0 * g * dzr;
+        const dw = dzi;
+        out_dP_bf16[p_base + D + 2 * M] = f32ToBf16Bits(dg);
+        out_dP_bf16[p_base + D + 2 * M + 1] = f32ToBf16Bits(dw);
+        out_dg[t] = dg;
+        out_dw[t] = dw;
+    }
 }
