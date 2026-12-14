@@ -2760,10 +2760,12 @@ export fn q2d_planar_interleave(
         dst_f32[i_base + 1] = x;
         dst_f32[i_base + 2] = y;
         dst_f32[i_base + 3] = z;
-        dst_bf16[i_base] = f32ToBf16Bits(r);
-        dst_bf16[i_base + 1] = f32ToBf16Bits(x);
-        dst_bf16[i_base + 2] = f32ToBf16Bits(y);
-        dst_bf16[i_base + 3] = f32ToBf16Bits(z);
+        if (to_interleaved == 1) {
+            dst_bf16[i_base] = f32ToBf16Bits(r);
+            dst_bf16[i_base + 1] = f32ToBf16Bits(x);
+            dst_bf16[i_base + 2] = f32ToBf16Bits(y);
+            dst_bf16[i_base + 3] = f32ToBf16Bits(z);
+        }
     } else {
         dst_f32[p_base] = src_f32[i_base];
         dst_f32[p_base + qd_u] = src_f32[i_base + 1];

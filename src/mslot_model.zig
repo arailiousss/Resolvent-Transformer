@@ -727,6 +727,7 @@ pub const MslotModel = struct {
         const d_q2d_Q1: cu.CUdeviceptr = 0;
         const d_q2d_Asc = if (use_q2d_chunk) eng.work_arena.alloc(t_usz * 4 * m_usz * @sizeOf(f32)) else 0;
         const d_q2d_K0 = if (use_q2d_chunk) eng.work_arena.alloc(t_usz * 4 * m_usz * @sizeOf(f32)) else 0;
+        const d_q2d_st_p = if (use_q2d_chunk) eng.work_arena.alloc(@as(usize, B) * md_bytes) else 0;
 
         // 1. Embed + RMSNorm(0)
         {
@@ -1042,7 +1043,30 @@ pub const MslotModel = struct {
                     cu.gemmStridedBatchedRowMajorTF32(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 128, qd, 128, 1.0, d_TiL_l, st_128_128, d_U_sc, st_32d, 0.0, d_W_l, st_32d, NC);
                     cu.gemmStridedBatchedRowMajorTF32(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, M, 4 * M, 32, -1.0, d_A_l, st_32m, d_q2d_K0, st_32_4m, 0.0, d_Mm_l, st_mm4, NC);
                     cu.gemmStridedBatchedRowMajorTF32(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, M, D, 32, 1.0, d_A_l, st_32m, d_W_l, st_32d, 0.0, d_Q_mats, st_md, NC);
-                    q2dKoggeStoneScan(eng.blas, eng.stream, self.mk.q2d_expand_M_to_A256, d_Mm_l, d_Q_mats, d_q2d_Q1, d_q2d_A0, d_q2d_A1, d_st_l, d_Hh_l, B, n_ch, D, 0);
+                    // Convert canonical interleaved state d_st_l [B*M, 4*qd] -> planar [B*M, 4, qd], scan, then convert back
+                    {
+                        const bm_u32: u32 = B * M;
+                        var ps = d_st_l;
+                        var pdf = d_q2d_st_p;
+                        var pdb: cu.CUdeviceptr = 0;
+                        var pT = bm_u32;
+                        var pD = D;
+                        var pti: u32 = 0;
+                        var args = [_]*anyopaque{ @ptrCast(&ps), @ptrCast(&pdf), @ptrCast(&pdb), @ptrCast(&pT), @ptrCast(&pD), @ptrCast(&pti) };
+                        cu.checkCu(cu.cuLaunchKernel(self.mk.q2d_planar_interleave, (bm_u32 * qd + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "q2d_st_to_p");
+                    }
+                    q2dKoggeStoneScan(eng.blas, eng.stream, self.mk.q2d_expand_M_to_A256, d_Mm_l, d_Q_mats, d_q2d_Q1, d_q2d_A0, d_q2d_A1, d_q2d_st_p, d_Hh_l, B, n_ch, D, 0);
+                    {
+                        const bm_u32: u32 = B * M;
+                        var ps = d_q2d_st_p;
+                        var pdf = d_st_l;
+                        var pdb: cu.CUdeviceptr = 0;
+                        var pT = bm_u32;
+                        var pD = D;
+                        var pti: u32 = 2;
+                        var args = [_]*anyopaque{ @ptrCast(&ps), @ptrCast(&pdf), @ptrCast(&pdb), @ptrCast(&pT), @ptrCast(&pD), @ptrCast(&pti) };
+                        cu.checkCu(cu.cuLaunchKernel(self.mk.q2d_planar_interleave, (bm_u32 * qd + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "q2d_st_to_i");
+                    }
                     // AH0 = A @ H_hist (saved in d_ks_l for bwd!), B = beta * (U - AH0), W = Tinv_L @ B
                     cu.gemmStridedBatchedRowMajorTF32(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 32, D, M, 1.0, d_A_l, st_32m, d_Hh_l, st_md, 0.0, d_ks_l, st_32d, NC);
                     {
