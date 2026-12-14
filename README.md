@@ -1,194 +1,171 @@
-# Resolvent Transformer
+# Resolvent Transformer (`ℍ × ℍ`)
 
-A minimal, byte-level sequence architecture built from scratch in **Pure Zig** (`nvptx64-cuda` targeting Blackwell `sm_120a` + direct `libcuda` / `libcublas`, zero Python or PyTorch in training or inference).
+[![Language: Zig 0.17.1](https://img.shields.io/badge/Zig-0.17.1-f7a41d.svg)](https://ziglang.org/)
+[![Target: Blackwell sm_120a](https://img.shields.io/badge/CUDA-Blackwell%20sm__120a-76b900.svg)](#5-blackwell-sm_120a-silicon-engine)
+[![Dependencies: Zero Python/PyTorch](https://img.shields.io/badge/Dependencies-Zero%20Python%20%2F%20PyTorch-blue.svg)](#6-build--usage)
 
-- **One equation, zero bloat:** No `MLP/FFN`, no `KV` cache, no `conv1d`, no `exp`/`sigmoid`/`SiLU` in the model or optimizer, and no multi-head splits.
-- **Exact `O(1)` persistent memory:** A single continuous, never-resetting state (`130 KiB` at `D=256, L=4`; `260 KiB` at `D=512, L=4`) trained online on raw bytes (`0..255`).
-- **Full mechanistic expressivity at `0.85M` params:** `100%` `MQAR-24`, `99.9%` `4×`-OOD Selective Copy, `100%` `3×`-OOD `S₅` state tracking, and `96.7%` OOD `Dyck-3` brackets.
-- **Bare-metal Blackwell `sm_120a` runtime:** `128`-chunk bank-conflict-free associative WY scan (`0` atomics, `1.09 MB/s` at `D=512, L=4`, `44.33 MiB` L2-pinned) + pure-CPU `resolvent-talk` (`~8,500 B/s`, `0` GPU).
+A minimal, **pure byte-level, `O(1)`-memory** sequence architecture built from scratch in **Pure Zig** (`~18.5k` LOC compiling directly to NVIDIA Blackwell `sm_120a` PTX/cubin + `libcuda`/`libcublas`, zero Python or PyTorch in training or inference).
+
+- **One unified `ℍ × ℍ` dynamical law (`2.5 D²` params/layer):** No Softmax Attention, no `MLP/FFN`, no KV cache, no `conv1d`, no BPE tokenizer, no multi-head splitting, no `exp`/`sigmoid`/`SiLU` in the recurrence, and **zero dead rows**.
+- **Non-Abelian Hurwitz Quaternion dynamics (`1D` `SU(2)` Cayley + `2D` Unitary Quaternion Householder `M = 64`):** Reaches the proven algebraic ceiling of associative normed division algebras (Frobenius 1877, Hurwitz 1898, Adams 1960), giving order-sensitive 3D rotational memory with strictly bounded spectrum ($|\lambda| \le 1$).
+- **Resolvent Muon optimizer (`0` warmup, `0` gradient clipping, `0` Adam rank collapse):** Pairs 5-step Quintic Newton-Schulz orthogonalization ($U V^\top$) on all 2D operators with factored Resolvent Adam on byte embeddings/biases — delivering **`-0.268 BPB`** on Core4 and **`-0.277 BPB`** on Future-OOD over real-valued `ℝ × ℝ` + Resolvent Adam at equal `2.90M` active parameters.
+- **Exact `O(1)` continuous chronological streaming:** A single never-resetting persistent state (`1.06 MB` at `1024×L8`, `8.4 MB` at `2048×L32`) trained online on raw UTF-8 bytes (`0..255`).
 
 ---
 
-## 1. Architecture
+## 1. The Master Equation (`ℍ × ℍ`)
 
-Every token is a raw byte (`0..255`). Every layer applies the **Householder Resolvent** with rational step size $\beta_t = \frac{2g_t^2}{1 + g_t^2} \in [0, 2)$:
+Every input is a raw byte (`0..255`). Every layer in the entire architecture obeys **one single unified resolvent law**:
 
-$$H_t = H_{t-1} + \frac{2g_t^2}{1 + g_t^2}\,a_t\,(u_t - a_t^T H_{t-1})^T, \qquad y_t = q_t^T H_t \qquad (\|a_t\|_2 = \|q_t\|_2 = 1)$$
+$$H_t = H_{t-1} + a_t \cdot \beta_t \cdot \big(u_t - a_t^\top H_{t-1}\big), \qquad y_t = q_t^\top H_t$$
 
-Because $\beta_t \in [0, 2)$, the effective transition eigenvalue $1 - \beta_t = \frac{1 - g_t^2}{1 + g_t^2} \in (-1, 1]$ spans **signed reflections** while preserving **exact unit DC gain** ($a + b \equiv 1$, zero low-frequency blowup) and an **$O(g^2)$ noise deadzone**.
+driven by the **dissipative quaternion Cayley map** ($\mathbb{R}^4 \to \mathbb{B}(\mathbb{H})$, guaranteeing $|\mu_t| \le 1$ with zero transcendental functions):
 
-The architecture simply alternates the slot count $M$ of that exact same equation across layers:
+$$\mu_t(g_t, \mathbf{w}_t) = \frac{(1 - g_t^2) - 2\mathbf{w}_t}{(1 + g_t^2)^2 + \|\mathbf{w}_t\|^2} \in \mathbb{H}, \qquad \beta_t = 1 - \mu_t$$
 
-- **Even layers (`M = 1`, `h ∈ ℝ^D`):** 1D Householder Resolvent — handles multi-scale token shifting, syntax, and depth tracking (eliminating `conv1d`).
-- **Odd layers (`M = 64`, `H ∈ ℝ^{64 × D}`):** 2D Householder Resolvent — provides `64`-slot self-evicting content-addressable working memory and non-abelian group state.
+Alternating the slot count $M$ across depth gives two complementary dynamical regimes from the exact same equation:
+
+- **Even layers (`1D`, $M = 1$, $a_t = q_t = 1$, `3 D²` params):** Collapses to $h_t = \mu_t \cdot h_{t-1} + (1 - \mu_t) \cdot u_t \in \mathbb{H}^{D/4}$ — $D/4$ independent non-Abelian **`SU(2)` gyroscopes** handling broadband phase, syntax, and local recurrence (eliminating `conv1d`).
+- **Odd layers (`2D`, $M = 64$, $\|a_t\|_2 = \|q_t\|_2 = 1$, `2 D² + 144 D` params):** Rank-1 **unitary quaternion Householder** content-addressable working memory $H_t \in \mathbb{H}^{64 \times (D/4)}$ with exact $144$-row compact key/rotor packing (zero dead rows).
 
 ```zig
-var x = E[byte];                                                 // [D], tied E: [256, D]
+var x = E[byte];                                             // [D], tied E: [256, D]
 for (layers, 0..) |*L, l| {
-    const x_n = rmsNorm(x);                                      // zero-gamma RMSNorm
-    const y = if ((l & 1) == 0) blk: {                           // M = 1 (even layers)
-        const u, const g_raw = matVecSplit(L.W_in, x_n);         // [D], [D]
-        const g = g_raw + L.b_g;
-        L.h = ((1.0 - g * g) * L.h + 2.0 * g * g * u) / (1.0 + g * g);
+    const x_n = rmsNorm(x);                                  // zero-gamma RMSNorm
+    const y = if ((l & 1) == 0) blk: {                       // 1D: M = 1, D/4 SU(2) Cayley rotors
+        const u, const g, const w = project1D(L.W_in, L.b_g, x_n);
+        const mu = quatCayley(g, w);                         // |mu| <= 1, non-Abelian
+        L.h = qMul(mu, L.h) + qMul(1 - mu, u);               // [D/4] Quat
         break :blk L.h;
-    } else blk: {                                                // M = 64 (odd layers)
-        const u, const a, const q, const g = projectAndL2Norm(L.W_in, L.b_g, x_n);
-        const beta = (2.0 * g * g) / (1.0 + g * g);
-        L.H += beta * outer(a, u - matVecT(L.H, a));             // [M, D]
-        break :blk matVecT(L.H, q);                              // [D]
+    } else blk: {                                            // 2D: M = 64 Unitary Quat Householder
+        const u, const a, const q, const g, const w = project2D(L.W_in, L.b_g, x_n);
+        const beta = 1 - quatCayley(g, w);                   // Quat Householder rotor
+        L.H += outer(a, qMul(beta, u - matVecT(L.H, a)));    // [64, D/4] Quat
+        break :blk matVecT(L.H, q);                          // [D]
     };
-    x = x + matVec(L.W_out, y);                                  // [D]
+    x = x + matVec(L.W_out, y);                              // [D]
 }
-const scores = matVec(E, rmsNorm(x));                            // [256] byte logits
+const logits = matVec(E, rmsNorm(x));                        // [256] raw byte logits
 ```
 
-### Architectural Layout Map (`D=512, L=4, M=64`)
+### Architectural Flow (`D = 1024, L = 8, M = 64` — `21.83M` Active Params, `1.06 MB` State)
 
 ```mermaid
 flowchart TD
-    IN["Raw Byte Input (0..255)"] --> EMB["Tied Embedding E [256, 512]"]
-    EMB --> L0["Layer 0 — 1D Householder (M=1)\nRMSNorm -> W_in -> h += β(u - h) -> W_out + res\nState h: [512] (2 KiB)"]
-    L0 --> L1["Layer 1 — 2D Householder (M=64)\nRMSNorm -> W_in -> H += β a(u - aᵀH)ᵀ -> qᵀH -> W_out + res\nState H: [64, 512] (128 KiB)"]
-    L1 --> L2["Layer 2 — 1D Householder (M=1)\nRMSNorm -> W_in -> h += β(u - h) -> W_out + res\nState h: [512] (2 KiB)"]
-    L2 --> L3["Layer 3 — 2D Householder (M=64)\nRMSNorm -> W_in -> H += β a(u - aᵀH)ᵀ -> qᵀH -> W_out + res\nState H: [64, 512] (128 KiB)"]
-    L3 --> NORM["Final Zero-γ RMSNorm (0 params)"]
-    NORM --> HEAD["Tied LM Head Eᵀ [512 -> 256]"]
-    HEAD --> OUT["Next-Byte Logits [256]"]
-```
-
-```text
-ResolventTransformerForCausalLM(
-  (embed_tokens): TiedByteEmbedding(256, 512)                              # 131,072 params
-  (layers): ModuleList(
-    (0, 2): 2 x HouseholderResolvent1DLayer(                               # M = 1 (even layers)
-      (norm): ZeroGammaRMSNorm(512, eps=1e-6)                              # 0 params
-      (W_in): Linear(512 -> 1024, bias=False)                              # 524,288 params  [u:512, g_raw:512]
-      (b_g):  Parameter(512)                                               # 512 params      (log-spaced 0.02..2.0)
-      (state): PersistentVector(h=[512], fp32)                             # 2 KiB / layer   (never resets)
-      (W_out): Linear(512 -> 512, bias=False)                              # 262,144 params
-    )
-    (1, 3): 2 x HouseholderResolvent2DLayer(                               # M = 64 (odd layers)
-      (norm): ZeroGammaRMSNorm(512, eps=1e-6)                              # 0 params
-      (W_in): Linear(512 -> 1024, bias=False)                              # 524,288 params  [u:512, a:64, q:64, g:1]
-      (b_g):  Parameter(512)                                               # 512 params      (b_g[0]=1.0)
-      (state): PersistentSlots(H=[64, 512], fp32)                          # 128 KiB / layer (never resets)
-      (W_out): Linear(512 -> 512, bias=False)                              # 262,144 params
-    )
-  )
-  (final_norm): ZeroGammaRMSNorm(512, eps=1e-6)                            # 0 params
-  (lm_head): TiedLinear(512 -> 256, weight=embed_tokens.weight)            # 0 extra params
-)
-# Total Parameters: 3,278,848 (3.28M) | Active Persistent State: 260 KiB | MLP: 0 | conv1d: 0 | Heads: 0
+    IN["Raw UTF-8 Byte (0..255)"] --> EMB["Tied Embedding E [256, 1024] (0.26M)"]
+    EMB --> EV["Even Layers L0, L2, L4, L6 — 1D SU(2) Cayley\nRMSNorm -> W_in [2048x1024] -> h = mu*h + (1-mu)*u -> W_out + res\n256 Quat Gyroscopes (4 KiB/layer)"]
+    EV --> OD["Odd Layers L1, L3, L5, L7 — 2D Unitary Quat Householder (M=64)\nRMSNorm -> W_in [1168x1024] -> H += a*beta*(u - a^T H) -> q^T H -> W_out + res\n64x256 Quat Memory Slots (256 KiB/layer)"]
+    OD --> NORM["Final Zero-Gamma RMSNorm (0 params)"]
+    NORM --> HEAD["Tied LM Head E^T [1024 -> 256] (0 extra params)"]
+    HEAD --> OUT["Next-Byte Distribution [256]"]
 ```
 
 ---
 
-## 2. What Is Removed
+## 2. Cousins & Mathematical Lineage
 
-| Component | Standard Transformer / Modern SSM | Resolvent Transformer |
+Resolvent Transformer did not appear in a vacuum. Below are the exact architectural and mathematical cousins that share lineage with components of this engine — and where Resolvent diverges:
+
+| Family / Paper | Shared Principle | Key Difference in Resolvent (`ℍ × ℍ`) |
 | :--- | :--- | :--- |
-| **Tokenization** | BPE (`32k–128k` vocab) | Raw bytes (`256` vocab, tied `E`) |
-| **MLP / FFN** | `~67%` of parameters (`SwiGLU`/`GeLU`) | **None (`0`)** |
-| **KV Cache** | `O(T)` growing memory | **None (`O(1)` persistent `H`)** |
-| **Short Conv (`conv1d`)** | Required by Mamba / DeltaNet / GDN | **None (`0`)** — replaced by `M = 1` layers |
-| **Transcendental Gates** | `exp`, `sigmoid`, `SiLU`, `softplus` | **None (`0`)** — purely rational $\frac{2g^2}{1+g^2}$ |
-| **Multi-Head Splitting** | `n_heads` with per-head projections | **None (`0`)** |
-| **LR Schedule / Warmup** | Cosine decay + warmup + clip threshold | **None (`0`)** with `Resolvent Adam` |
-| **Runtime Stack** | Python + PyTorch + Triton | **Pure Zig** → `sm_120a` cubin + `libcublas` |
+| **DeltaNet / Gated DeltaNet / Qwen 4** *(Yang et al., 2024–2026)* | Rank-1 Householder / delta-rule state update ($I - \beta a a^\top$) + compact WY chunked parallelization | DeltaNet / Qwen 4 stay **real-valued (`ℝ`, `0°/180°` only)** and still require `3:1` Sparse Attention, `8 D²` MoE MLPs, and BPE. Resolvent lifts the update to **unitary quaternions (`ℍ`)** and deletes Attention & MLPs completely. |
+| **Icosian (Quaternionic SSM)** *(OpenReview, Sept 2026)* | Non-Abelian 4D quaternion recurrence overcoming commutative diagonal SSM bottlenecks | Icosian applies two-sided `SO(4)` quaternions (`q_L · h · q_R`) to a **`1D` Mamba-3 SSM** with SwiGLU MLPs and AdamW. Resolvent uses minimal left `SU(2)` Cayley in `1D` (`4` gate scalars/ch) **plus** `2D` unitary quaternion Householder (`M = 64`), zero MLPs, and Resolvent Muon. |
+| **RWKV-7 (Goose) & Mamba-2/3** *(Peng; Gu & Dao)* | Pure `O(1)` recurrent sequence modeling and linear-time state-space duality | Diagonal/real-valued transitions (`ℝ`/`ℂ`) still require `conv1d` and `8 D²` channel-mixing MLPs. Resolvent replaces `conv1d` with `1D` `SU(2)` layers and eliminates the MLP slab (`2.5 D²`/layer). |
+| **Liquid AI (`LFM2` / `LFM3`)** *(2025–2026)* | Edge-focused sub-quadratic sequence mixing | `LFM3` is a tri-hybrid (gated short convs + sliding-window + global Attention + MLPs + BPE). Resolvent is **100% strictly `O(T)` / `O(1)` memory** with zero Attention and native raw bytes. |
+| **Muon & Moonlight** *(Keller Jordan; Kimi, 2024–2025)* | Nesterov momentum + 5-step Quintic Newton-Schulz ($U V^\top$) spectral-norm updates + $0.2\sqrt{\max(R,C)}$ scaling | **Resolvent Muon** adds μP depth scaling ($\div (L/4)$), rectangular `[144 × D]` Gram NS-5 for zero-dead-row `2D` blocks, and pairs with **Resolvent Adam** on `E`/`b_g` for `warmup = 0` and `grad_clip = off`. |
+| **Kalman Filtering & Predictive Coding** *(Kalman 1960; Rao & Ballard 1999)* | Innovation-driven state updates $H_t = H_{t-1} + K_t(u_t - a_t^\top H_{t-1})$ | Each `2D` layer is an exact online rank-1 quaternion Kalman filter; `L7` innovation naturally separates repetitive boilerplate (`0.978` AUROC) and random noise (`0.785` AUROC) from structured code. |
+| **Hurwitz, Frobenius, Cayley & Householder** *(1877–1958)* | Associative division algebras (`ℝ → ℂ → ℍ`), unitary Cayley maps, Householder reflections | `ℍ` is the proven mathematical ceiling for associative parallel prefix scans (`𝕆` breaks associativity; `𝕊` adds zero divisors). |
 
 ---
 
-## 3. Mechanistic Probes (`0.85M` Params)
+## 3. Benchmarks & Controlled Ablations
 
-Evaluated from scratch on RTX 5090 (`D=256, L=4`, `AdamW`, zero `conv1d`, zero `MLP`, zero `exp`):
+### A. Mechanistic Expressivity Probes (`0.85M` Params, `D = 256, L = 4`)
+Evaluated from scratch with zero `conv1d`, zero `MLP`, and zero `exp`:
 
-| Probe | Chance | `1D` Householder (`M=1`) | **`Alt (M=1 → M=64)`** (`130 KiB` state) |
+| Probe | Chance | `1D` Householder (`M = 1`) | **`Alt (M = 1 → M = 64)`** (`130 KiB` state) |
 | :--- | :---: | :---: | :---: |
-| **MQAR-4 / 8 / 16 / 24** (`L=64..160`) | `1.56%` | `26.1 / 17.5 / 12.5 / 9.2%` | **`98.5 / 99.95 / 100.0 / 100.0%`** |
-| **Selective Copy 16B** (`L=256` → `1024` OOD) | `6.25%` | `22.19%` / `20.24%` | **`99.93%` / `99.90%`** |
-| **`S₅` Permutations** (`32` → `96` OOD) | `0.83%` | `4.81%` / `1.71%` | **`100.0%` / `100.0%`** |
-| **Dyck-3 Nested Brackets** (`L=128` → `512, d≤22` OOD) | `33.3%` | **`99.41%` / `98.23%`** | **`98.13%` / `96.72%`** |
-| **Running Parity `Z₂`** (`L=64` → `256` OOD) | `50.0%` | **`100.0%` / `100.0%`** | **`100.0%`** ID |
+| **MQAR-4 / 8 / 16 / 24** (`L = 64..160`) | `1.56%` | `26.1 / 17.5 / 12.5 / 9.2%` | **`98.5 / 99.95 / 100.0 / 100.0%`** |
+| **Selective Copy 16B** (`L = 256 → 1024` OOD) | `6.25%` | `22.19% / 20.24%` | **`99.93% / 99.90%`** |
+| **`S₅` Permutations** (`32 → 96` OOD) | `0.83%` | `4.81% / 1.71%` | **`100.0% / 100.0%`** |
+| **Dyck-3 Nested Brackets** (`L = 128 → 512` OOD) | `33.3%` | **`99.41% / 98.23%`** | **`98.13% / 96.72%`** |
+| **Running Parity `Z₂`** (`L = 64 → 256` OOD) | `50.0%` | **`100.0% / 100.0%`** | **`100.0%`** ID |
 
-### Long-Horizon Episodic Memory (`M = D²` Product-Key Sparse Householder)
+### B. Controlled `25,000`-Step `ℍ × ℍ` + Resolvent Muon Ablation (`102.4 MB`, `D = 512, L = 4`)
+Exact matched chronological stream (`B = 1`, `4,096 B/step`, `0` warmup, `0` grad clip). All metrics in **bits-per-byte (BPB, lower is better)**:
 
-Replacing a single odd layer with **`M = D²` Product-Key Sparse Householder** (`top-8 × top-8 = 64` active slots out of `D²`, `0` atomics, `0` `H_hist` VRAM via exact algebraic reverse un-update `H_{t-1} = H_t - w_a δ^T`, `FP64` gradient cosine `0.999999`) breaks right through dense `M = 64`'s 64-slot wall on far-horizon recall (`D=128, L=4`):
+| Configuration (`D = 512, L = 4, M = 64`) | Active Params | Mean `Core4` | Peak `Core4` | Mean `Future-OOD` | `25k` Train EMA |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `ℝ × ℝ` + Resolvent Adam | `2.90M` | `3.3128` | `3.1520` | `4.1586` | `1.8722` |
+| `ℍ × ℍ` + Resolvent Adam | `2.90M` | `3.3110` | `3.1490` | `4.1484` | `1.8194` |
+| **`ℍ × ℍ` + Resolvent Muon (`0` dead rows)** | **`2.90M`** | **`3.0448`** | **`2.8981`** | **`3.8816`** | **`1.2582`** |
+| **Net Gain (`ℝ×ℝ RAdam → ℍ×ℍ Muon`)** | **Same (`0` bloat)** | **`-0.2680` BPB** | **`-0.2539` BPB** | **`-0.2770` BPB** | **`-0.6140` BPB** |
 
-| Probe | Dense `M=64` | **`PK M=D²` (`16,384` slots)** |
-| :--- | :---: | :---: |
-| **`MQAR-96 @ L=384`** *(past 64-slot wall)* | `71.88%` (`CE 0.7283`) | **`81.18%` (`CE 0.5043`)** |
-| **`Far-MQAR-96 @ L=1024`** *(`~760`-token distractor gap)* | `0.00%` (`CE 4.7065`) | **`75.93%` (`CE 0.6514`, `-4.05` nats)** |
+*(Wins `5 / 5` checkpoints on every benchmark and runs faster wall-clock than Resolvent Adam: `1,037 KB/s` solo on a single RTX 5090.)*
 
----
+### C. Full `60.83 GB` (`14.85M`-Step) Chronological Chronicle Reference (`1962 → 2026`)
+Unshuffled `42`-stream systems/code/CS chronicle (`linux`, `unix_bsd`, `gcc`, `llvm`, `rust`, `formal_proofs`, `utzoo`, `lkml`, etc.), evaluated zero-leakage on cloned state:
 
-## 4. Real-Corpus Results (`1962 → 2026` Chronological Stream)
+| Run | Active Params | Live State | Best `Core4` | `val_mm` | `ood_sqlite` | `ood_zig` | Best `Future-OOD` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `1D` Backward Euler (`512×L4`, `100%`) | `3.28M` | `8 KiB` | `1.9501` | `1.7904` | `1.9162` | `1.7207` | `2.1443` |
+| `Alt(M=1→64) ℝ×ℝ` + RAdam (`512×L4`, `100%`) | `3.28M` | `260 KiB` | `1.8013` | `1.4980` | `1.7460` | `1.6335` | `2.1371` |
+| **`Alt(M=1→64) ℍ×ℍ` + Muon (`1024×L8`)** | **`21.83M`** | **`1.06 MiB`** | **`1.6558`* *(by 6.7 GB)*** | **`1.3990`** | **`1.4071`** | **`1.5802`** | **`2.1031`** |
 
-All runs read a strictly chronological, unshuffled `60.83 GB` stream (`B = 1`, `4,096` bytes/step, single never-resetting state) and are evaluated zero-leakage (read-only cloned state) every `5,000` steps. All metrics are **bits-per-byte (BPB, lower is better)**.
-
-### Matched `100,000`-Step Ablation (`409.6 MB`, `1962 → 1983`, `D=512, L=4, 3.28M` params)
-
-Isolates each architectural step at identical parameter count: positive-only `1D` **Backward Euler** ($\beta = \frac{g^2}{1+g^2} \in [0, 1)$, strictly positive eigenvalues, `Parity OOD = 49.3%`) → signed `1D` **Householder** ($\beta = \frac{2g^2}{1+g^2} \in [0, 2)$, signed reflections, `Parity OOD = 100.0%`) → **Alternating `M=1 → M=64` Householder**:
-
-| Metric (`5k..100k`) | `1D` Backward Euler | `1D` Householder | **`Alt (M=1 → M=64)` Householder** | Gain vs Euler |
-| :--- | :---: | :---: | :---: | :---: |
-| **Mean `Core4` BPB** | `3.2337` | `3.1581` | **`2.9730`** | **`-0.2606` BPB** |
-| **Best `Core4` BPB** | `2.7607` | `2.7264` | **`2.5477`** | **`-0.2130` BPB** |
-| **Mean `Future-OOD` BPB** | `3.9603` | `3.8875` | **`3.7999`** | **`-0.1604` BPB** |
-| **1983 Shift Spike (`step 100k`)** | `3.6737` | `3.5816` | **`2.9127`** | **`-0.7610` BPB (`2.5×` less forgetting)** |
-| **Checkpoint Win Rate** | — | `19 / 20` | **`20 / 20`** | — |
-
-### Full `60.83 GB` (`14.85M`-Step) `1D` Scaling Reference
-
-| Model (`1D` Backward Euler) | Params | State (`L.h`) | LR | Med `Core4` | Best `Core4` | `val_mm` | `val_classics` | `ood_zig` | `ood_sqlite` | `era_rust` | `Future-OOD` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `D=256, L=2` | `0.46M` | `2 KiB` | `1e-3` | `2.7936` | `2.4046` | `2.2509` | `2.2257` | `2.1433` | `2.3260` | `2.4733` | `2.7750` |
-| `D=256, L=4` | `0.85M` | `4 KiB` | `1e-3` | `2.5319` | `2.1510` | `2.0293` | `2.0651` | `1.8893` | `2.1004` | `2.1803` | `2.5011` |
-| **`D=512, L=4`** | **`3.28M`** | **`8 KiB`** | **`5e-4`** | **`2.2928`** | **`1.9501`** | **`1.7904`** | **`1.8925`** | **`1.7207`** | **`1.9162`** | **`1.9085`** | **`2.1443`** |
+*\*Clean equilibrium-bounded `1024×L8` run (`lr = 2.5e-4, wd = 0.05`) currently training across the full `60.83 GB` chronicle (`-0.215 BPB` better Mean Future-OOD out of the gate vs `wd = 0.001`).*
 
 ---
 
-## 5. Optimizer & Silicon Engine
+## 4. Weight Geometry & Why Muon + `ℍ × ℍ` Works
 
-### Resolvent Adam (`--optimizer resolvent-adam`)
-A clock-free, threshold-free optimizer using rank-1 factored second moments (`r_i c_j / mean(c)`, `14` bytes/param instead of `18`) and a strictly bounded `1D` resolvent step:
+Direct SVD + bias analysis of the completed **`60.8 GB` `512×L4 ℝ×ℝ + RAdam`** checkpoint vs. **`4.72 GB` `1024×L8 ℍ×ℍ + Muon`** reveals two structural mechanisms:
 
-$$\Delta w = -\eta \cdot \frac{m}{\sqrt{v + m^2 + \sigma_0^2}} - \eta \lambda w$$
+1. **Muon eliminates Adam's `70–85%` rank collapse:**
+   - Under Resolvent Adam (`60.8 GB`), `L1 2D W_in_key` collapsed to **effective rank `1.4 / 144` (`0.9%`)** with a **`s_max = 448.2`** spectral spike, and middle layers shrank to `14%–30%` of full dimension (`stable_rank = 10–27`).
+   - Under **Resolvent Muon**, orthogonal `U V^\top` updates keep every middle weight matrix (`L1–L6`) at **`43%–63%` effective rank** (`stable_rank = 63–147`, clean `s_max = 11–25`), expanding cleanly from input (`L0 W_out = 646 / 1024`) and funneling into the byte logit manifold (`L7 W_out = 118 / 1024`).
+2. **Spontaneous 4-stage `SU(2)` memory hierarchy (`L1 → L7`):**
+   - **`L1` (Fast Syntax):** `12.2%` retention, **`118.1°`** 3D quaternion turn, key rank `10.5 / 144`.
+   - **`L3` (Mid Context):** `51.8%` retention, **`41.3°`** turn, key rank `14.1 / 144`.
+   - **`L5` (Long-Term Core):** **`87.6%`** retention, **`92.1°`** orthogonal quarter-turn in `SU(2)`, key rank **`73.1 / 144`** (`52×` richer than Adam's collapsed `L1`!).
+   - **`L7` (Logit Readout):** `35.5%` retention, **`45.9°`** turn, key rank `65.6 / 144`.
+   - **Spectral Equilibrium Law:** In `muon_apply_update`, outward push $\eta_{\text{muon}} = (0.2\sqrt{D} / (L/4))\eta$ balances inward decay $\eta\cdot\text{wd}\cdot\|W\|_{\text{op}}$ at $\|W\|_{\text{op}}^{\max} = \frac{0.2\sqrt{D}}{(L/4)\,\text{wd}}$ — independent of step count $t$, enabling permanently bounded $t \to \infty$ continual learning.
 
-No bias-correction clock, no LR warmup, and unconditional unit-norm gradient scaling — keeping online continual training permanently plastic without gradient spikes.
+---
 
-### Blackwell `sm_120a` Execution
-- **128-Chunk Associative WY Scan:** Collapses the `4,096`-token `M=64` serial recurrence into `128` parallel `32`-token chunks (`cuBLAS` batched GEMMs + bank-conflict-free `sm_M64[64*65]` SMEM inter-chunk scan, `0` atomics, `0` `div.u32`).
-- **Throughput (`D=512, L=4, Alt M=1 → M=64`):** **`1.09 MB/s`** (`3.9 GB/hr`) on a single RTX 5090, with the entire `44.33 MiB` persistent model + optimizer + state arena pinned inside the `96 MiB` L2 cache.
-- **Verified Determinism:** `FP64` finite-difference gradient cosine `0.999935`, `0` slow FP32 divisions in PTX, and **SHA-256 bit-exact** atomic checkpoint save/resume (`RTRANCKP` v1 & v2).
+## 5. Blackwell `sm_120a` Silicon Engine
+
+- **Work-Efficient Quaternion WY-Blelloch Scan (`q2dKoggeStoneScan`):** Compresses `4,096`-byte `M = 64` quaternion Householder recurrences into `128` parallel `32`-byte chunks (`128×128` block-quaternion `T_inv_L` + `256×256` real-expanded TF32 Tensor-Core Blelloch tree).
+- **`A_tree` Transpose Reuse in Backward (`0` `A@A` GEMMs in backward):** Reuses forward's exact prefix tree via `CUBLAS_OP_T`, speeding up `scan_bwd` by **`2.13×`** (`0.294 ms → 0.138 ms`) with `FP64` finite-difference gradient cosine **`0.999999`** (`max diff = 5.78e-6`).
+- **Full-Step CUDA Graph Capture:** Captures the entire forward + backward + batched Muon step (`cuStreamBeginCapture_v2` / `cuGraphLaunch`) to eliminate host launch latency.
+- **Selective L2 SRAM Pinning:** Pins hot `BF16` weights + persistent `O(1)` state inside Blackwell's `96 MiB` L2 cache (`43.63 MiB / 96 MiB` at `1024×L8`, `222.2 KB/s` solo on 1× RTX 5090).
 
 ---
 
 ## 6. Build & Usage
 
-Requires **Zig `0.17.1+`** and **CUDA** (`ptxas`, `libcuda`, `libcublas` — auto-detected from `vendor/cuda/` or `/usr/local/cuda`). Defaults to Blackwell `sm_120a`; pass `-Darch=sm_89` (RTX 4090) or `-Darch=sm_90` (H100) for other NVIDIA GPUs.
+Requires **Zig `0.17.1+`** and **CUDA** (`ptxas`, `libcuda`, `libcublas` — auto-detected from `vendor/cuda/` or `/usr/local/cuda`). Defaults to Blackwell `sm_120a`; pass `-Darch=sm_89` (RTX 4090), `-Darch=sm_90` (H100), or `-Darch=sm_100a` (B200) for other NVIDIA GPUs.
 
 ```bash
-# Build all binaries (compiles Zig -> PTX -> cubin; add -Darch=sm_89 or -Darch=sm_90 if not on Blackwell)
+# Build all binaries (Zig -> PTX -> cubin; add -Darch=sm_100a for B200 or -Darch=sm_90 for H100)
 zig build --release=fast
 
-# Run mathematical & determinism proof suites (zero external dataset needed)
+# Run mathematical & FP64 gradient proof suites (zero external dataset required)
 ./zig-out/bin/resolvent-prove
 ./zig-out/bin/resolvent-adam-prove
 ./zig-out/bin/resolvent-mslot --alt --proof-only
 ./zig-out/bin/resolvent-pk-prove
 
-# Run mechanistic probe suite & Far-Horizon MQAR-96 A/B (zero external dataset needed)
+# Run mechanistic probe suite (MQAR-24, Selective Copy, S5, Dyck-3, Parity)
 ./zig-out/bin/resolvent-mslot --alt --d 256 --l 4 --m 64 --lr 2e-3 --steps-mult 2
-./zig-out/bin/resolvent-pk-prove --far-mqar
 
-# Train Alt (M=1 -> M=64) with Resolvent Adam
+# Train H x H Flagship (1024xL8, 21.83M active params, Resolvent Muon, 0 warmup, 0 grad clip)
 ./zig-out/bin/resolvent-train \
-  --alt-m 64 --optimizer resolvent-adam \
-  --d 512 --l 4 --batch-bytes 4096 --lr 5e-4 --wd 0.01 \
-  --eval-every 5000 --save-every 5000 --ckpt-dir checkpoints/altm64
+  --alt-m 64 --quat-1d --quat-2d --optimizer muon \
+  --d 1024 --l 8 --batch-bytes 4096 --lr 2.5e-4 --wd 0.05 \
+  --eval-every 2500 --save-every 2500 --ckpt-dir checkpoints/hxh_muon_d1024_l8_chronicle
 
-# Interactive pure-CPU inference (~8,500 B/s, 0 GPU; supports both 1D and Alt-M checkpoints)
-./zig-out/bin/resolvent-talk --ckpt checkpoints/altm64/latest.v6ckpt --prompt "The " --bytes 256
+# Launch live ML Observatory Web UI (http://localhost:8788, zero GPU touch)
+python3 web_dashboard.py
 ```
 
 ---
@@ -197,18 +174,14 @@ zig build --release=fast
 
 | Path | Role |
 | :--- | :--- |
-| `build.zig` | Compiles `src/kernels_sm120a.zig` & `src/kernels_mslot_sm120a.zig` to `sm_120a` cubins and builds all binaries |
-| `src/kernels_sm120a.zig` | `1D` Householder corner-turn scans, zero-$\gamma$ `RMSNorm`, fused Softmax-CE, `AdamW`, and `Resolvent Adam` |
-| `src/kernels_mslot_sm120a.zig` | `M`-slot Householder chunked WY prep, `32×32` exact `T⁻¹`, bank-conflict-free `128`-chunk scan, and backward |
-| `src/kernels_pk_sm120a.zig` | `M = D²` Product-Key sparse Householder (`top-8×8`, reversible `0`-`H_hist` bwd) & rational depth-res kernels |
-| `src/pk_prove_main.zig` | `FP64` proof (`cos=0.999999` / `1.000000`) & `MQAR-96` / `Far-MQAR-96 @ L=1024` A/B (`resolvent-pk-prove`) |
-| `src/cuda_sys.zig` | Minimal C-ABI bindings to `libcuda.so.1` and `libcublas.so.13` (including strided batched GEMM) |
-| `src/model_gpu.zig` | `1D` GPU engine, `64`-slot `CUevent`-guarded pinned DMA ring, `FP64` reference, and v1 checkpoints |
-| `src/mslot_model.zig` | `Alt (M=1 → M=64)` GPU engine, `Resolvent Adam` integration, and v2 atomic checkpoints |
-| `src/train_main.zig` | Online chronological trainer (`resolvent-train`) with zero-leakage 5-pillar & receding-horizon OOD evals |
-| `src/talk_main.zig` | Pure-CPU, zero-GPU byte inference (`resolvent-talk`) for v1 (`1D`) and v2 (`Alt-M`) checkpoints |
-| `src/prove_main.zig` | PTX instruction audit, `FP64` finite-difference proof, and bit-exact resume proof (`resolvent-prove`) |
-| `src/resolvent_adam_prove_main.zig` | `Resolvent Adam` `FP64` parity & determinism proof (`resolvent-adam-prove`) |
-| `src/mslot_bench_main.zig` | `M`-slot `FP64` gradient proof & mechanistic probe runner (`resolvent-mslot`) |
-| `src/probes_main.zig` | `1D` 6-probe mechanistic benchmark suite (`resolvent-probes`) |
-| `web_dashboard.py` | Zero-GPU live web trajectory viewer (`http://localhost:8788`) |
+| `build.zig` | Compiles all `.zig` PTX kernel modules to `sm_120a` cubins and builds every binary |
+| `src/kernels_pk_sm120a.zig` | `1D` `SU(2)` Cayley scans, `2D` unitary quaternion Householder WY-Blelloch, batched Muon NS-5, and `M = D²` Product-Key kernels |
+| `src/kernels_sm120a.zig` | Zero-$\gamma$ `RMSNorm`, fused Softmax-CE, `1D` real Householder scans, `AdamW`, and `Resolvent Adam` |
+| `src/kernels_mslot_sm120a.zig` | Real-valued `M`-slot Householder WY prep, `32×32` `T⁻¹`, and `128`-chunk scan |
+| `src/mslot_model.zig` | Unified `Alt (M=1 → M=64)` `ℝ×ℝ` / `ℍ×ℍ` GPU engine, CUDA Graph capture, `A_tree` reuse, Resolvent Muon, and atomic v2 checkpoints |
+| `src/train_main.zig` | Online chronological byte trainer (`resolvent-train`) with zero-leakage Core4 & receding-horizon Future-OOD evals |
+| `src/talk_main.zig` | Zero-GPU pure-CPU byte inference (`resolvent-talk`) |
+| `src/cuda_sys.zig` | Minimal C-ABI bindings to `libcuda` and `libcublas` |
+| `src/prove_main.zig` / `pk_prove_main.zig` / `resolvent_adam_prove_main.zig` | PTX instruction audits, `FP64` finite-difference gradient proofs, and bit-exact resume proofs |
+| `src/mslot_bench_main.zig` / `probes_main.zig` | Mechanistic probe suites (`MQAR`, `Selective Copy`, `S₅`, `Dyck-3`, `Parity`) |
+| `web_dashboard.py` | Zero-GPU ML Observatory web dashboard (EMA smoothing, Log/Linear MB, multi-run overlay, leaderboard, live tail) |

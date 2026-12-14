@@ -3,9 +3,10 @@
 zig-out/
 zig-out-*/
 
-# Training checkpoints, logs, and local backups
+# Training checkpoints, logs, live fetched deltas, and local backups
 checkpoints/
 backups/
+live_deltas_dec2026/
 
 # Local CUDA / vendor symlinks (link your local CUDA toolkit/libs)
 vendor

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Resolvent Transformer — Live Read-Only Chronological Training Web Observatory.
+Resolvent Transformer — Clean Live ML Experiment Observatory (Port 8788).
 Zero GPU / VRAM touch; incrementally tails checkpoints/*/eval_history.jsonl,
-chronicle_log.jsonl, and service_stdout.log on port 8788.
+chronicle_log.jsonl, and service_stdout.log.
 """
 
 import json
@@ -14,50 +14,72 @@ from urllib.parse import parse_qs, urlparse
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 CKPT_ROOT = os.path.join(PROJECT_DIR, "checkpoints")
-TOTAL_CORPUS_MB = 60827.36
+TOTAL_CORPUS_MB = 60827.37
 
 RUN_META = {
-    "v6_d256_l4_1state_chronicle": {
-        "short": "D=256 L=4 (1-State)",
-        "desc": "0.85M params · 1,024 neurons · 4 KiB L.h",
-        "color": "#34d399",
+    "hxh_muon_d1024_l8_chronicle": {
+        "short": "1024×L8 H×H + Muon",
+        "desc": "21.83M active · H×H Quat · Resolvent Muon · lr=2.5e-4 wd=0.05",
+        "params": "21.83M",
+        "opt": "Resolvent Muon",
+        "color": "#38bdf8",
         "order": 0,
     },
-    "v6_d256_l2_1state_chronicle": {
-        "short": "D=256 L=2 (1-State Floor)",
-        "desc": "0.46M params · 512 neurons · 2 KiB L.h",
-        "color": "#38bdf8",
+    "altm64_d512_l4_radam_chronicle": {
+        "short": "512×L4 R×R + RAdam (60.8GB)",
+        "desc": "3.28M · Alt(M=1→64) R×R · Resolvent Adam · 100% Complete",
+        "params": "3.28M",
+        "opt": "Resolvent Adam",
+        "color": "#a78bfa",
         "order": 1,
     },
-    "v6_d512_l2_1state_chronicle": {
-        "short": "D=512 L=2 (1-State)",
-        "desc": "1.70M params · 1,024 neurons · 4 KiB L.h",
-        "color": "#f5b942",
+    "v6_d512_l8_chronicle": {
+        "short": "512×L8 (1D Legacy)",
+        "desc": "6.43M · 1D 84-Chan Legacy",
+        "params": "6.43M",
+        "opt": "AdamW",
+        "color": "#f472b6",
         "order": 2,
     },
-    "v6_d512_l4_1state_chronicle": {
-        "short": "D=512 L=4 (lr=1e-3)",
-        "desc": "3.28M params · 2,048 neurons · lr=1e-3",
-        "color": "#fb7185",
+    "v6_d512_l4_lr5e4_chronicle": {
+        "short": "512×L4 (1D lr=5e-4)",
+        "desc": "3.28M · 1D Resolvent",
+        "params": "3.28M",
+        "opt": "AdamW",
+        "color": "#a3e635",
         "order": 3,
     },
-    "v6_d512_l2_lr5e4_chronicle": {
-        "short": "D=512 L=2 (lr=5e-4)",
-        "desc": "1.70M params · 1,024 neurons · lr=5e-4",
-        "color": "#fde047",
+    "v6_d512_l4_1state_chronicle": {
+        "short": "512×L4 (1D lr=1e-3)",
+        "desc": "3.28M · 1D Resolvent",
+        "params": "3.28M",
+        "opt": "AdamW",
+        "color": "#fb7185",
         "order": 4,
     },
-    "v6_d512_l4_lr5e4_chronicle": {
-        "short": "D=512 L=4 (lr=5e-4)",
-        "desc": "3.28M params · 2,048 neurons · lr=5e-4",
-        "color": "#a3e635",
+    "v6_d512_l2_lr5e4_chronicle": {
+        "short": "512×L2 (1D lr=5e-4)",
+        "desc": "1.70M · 1D Resolvent",
+        "params": "1.70M",
+        "opt": "AdamW",
+        "color": "#facc15",
         "order": 5,
     },
-    "v6_d512_l8_chronicle": {
-        "short": "D=512 L=8 (84-Chan)",
-        "desc": "6.43M params · 4,096 neurons · 84-Chan",
-        "color": "#a78bfa",
+    "v6_d256_l4_1state_chronicle": {
+        "short": "256×L4 (1D)",
+        "desc": "0.85M · 1D Resolvent",
+        "params": "0.85M",
+        "opt": "AdamW",
+        "color": "#34d399",
         "order": 6,
+    },
+    "v6_d256_l2_1state_chronicle": {
+        "short": "256×L2 (1D Floor)",
+        "desc": "0.46M · 1D Resolvent",
+        "params": "0.46M",
+        "opt": "AdamW",
+        "color": "#94a3b8",
+        "order": 7,
     },
 }
 
@@ -118,7 +140,7 @@ class IncrementalJsonlCache:
 CACHE = IncrementalJsonlCache()
 
 
-def read_tail_lines(path: str, max_bytes: int = 49152) -> list[str]:
+def read_tail_lines(path: str, max_lines: int = 45, max_bytes: int = 32768) -> list[str]:
     if not os.path.exists(path):
         return []
     try:
@@ -132,7 +154,7 @@ def read_tail_lines(path: str, max_bytes: int = 49152) -> list[str]:
     lines = raw.splitlines()
     if sz > max_bytes and lines:
         lines = lines[1:]
-    return lines
+    return lines[-max_lines:]
 
 
 def discover_runs() -> list[dict]:
@@ -160,8 +182,10 @@ def discover_runs() -> list[dict]:
             {
                 "short": name.replace("v6_", "").replace("_chronicle", ""),
                 "desc": name,
-                "color": "#fb7185",
-                "order": 10,
+                "params": "—",
+                "opt": "—",
+                "color": "#fb923c",
+                "order": 20,
             },
         )
         out.append(
@@ -169,9 +193,11 @@ def discover_runs() -> list[dict]:
                 "id": name,
                 "short": meta["short"],
                 "desc": meta["desc"],
+                "params": meta.get("params", "—"),
+                "opt": meta.get("opt", "—"),
                 "color": meta["color"],
                 "order": meta["order"],
-                "is_live": (now - mtime) < 30.0,
+                "is_live": (now - mtime) < 45.0,
                 "mtime": mtime,
             }
         )
@@ -179,7 +205,7 @@ def discover_runs() -> list[dict]:
     return out
 
 
-def downsample_rows(rows: list[dict], max_pts: int = 1200, key: str | None = None) -> list[dict]:
+def downsample_rows(rows: list[dict], max_pts: int = 800, key: str | None = None) -> list[dict]:
     n = len(rows)
     if n <= max_pts:
         return rows
@@ -232,19 +258,52 @@ def build_api_state(selected_run: str | None) -> dict:
     if not selected_run or selected_run not in valid_ids:
         selected_run = runs[0]["id"]
 
-    # Gather lightweight overlay trajectories (`step`, `tot_mb`, `utc`, `core4_bpb`, `future_ood_bpb`) for ALL runs:
     overlays = {}
+    leaderboard = []
     all_evals_by_run = {}
     for rm in runs:
         rid = rm["id"]
         ev_rows = CACHE.get_rows(os.path.join(CKPT_ROOT, rid, "eval_history.jsonl"), is_eval=True)
+        ch_rows = CACHE.get_rows(os.path.join(CKPT_ROOT, rid, "chronicle_log.jsonl"), is_eval=False)
         all_evals_by_run[rid] = ev_rows
+        last_ev = ev_rows[-1] if ev_rows else {}
+        last_ch = ch_rows[-1] if ch_rows else {}
+        tot_mb = last_ch.get("tot_mb") or last_ev.get("tot_mb") or 0.0
+        b_c4 = best_of(ev_rows, "core4_bpb")
+        b_ood = best_of(ev_rows, "future_ood_bpb")
+        b_mm = best_of(ev_rows, "val_mm")
+        b_zig = best_of(ev_rows, "ood_zig")
+        b_sql = best_of(ev_rows, "ood_sqlite")
+
+        leaderboard.append(
+            {
+                "id": rid,
+                "short": rm["short"],
+                "desc": rm["desc"],
+                "params": rm["params"],
+                "opt": rm["opt"],
+                "color": rm["color"],
+                "is_live": rm["is_live"],
+                "step": last_ch.get("step") or last_ev.get("step") or 0,
+                "tot_mb": tot_mb,
+                "pct": min(100.0, 100.0 * tot_mb / TOTAL_CORPUS_MB),
+                "utc": last_ch.get("utc") or last_ev.get("utc") or "—",
+                "kbs": last_ch.get("kbs", 0.0),
+                "cur_core4": last_ev.get("core4_bpb"),
+                "best_core4": b_c4["val"] if b_c4 else None,
+                "best_core4_mb": b_c4["tot_mb"] if b_c4 else None,
+                "best_ood": b_ood["val"] if b_ood else None,
+                "best_mm": b_mm["val"] if b_mm else None,
+                "best_zig": b_zig["val"] if b_zig else None,
+                "best_sqlite": b_sql["val"] if b_sql else None,
+            }
+        )
+
+        pts_src = downsample_rows([r for r in ev_rows if r.get("step", 0) >= 1], max_pts=600, key="core4_bpb")
         overlays[rid] = {
             "short": rm["short"],
-            "desc": rm["desc"],
             "color": rm["color"],
             "is_live": rm["is_live"],
-            "best_core4": best_of(ev_rows, "core4_bpb"),
             "points": [
                 {
                     "step": r["step"],
@@ -252,833 +311,782 @@ def build_api_state(selected_run: str | None) -> dict:
                     "utc": r.get("utc", ""),
                     "core4_bpb": r.get("core4_bpb"),
                     "future_ood_bpb": r.get("future_ood_bpb"),
-                    "ood_zig": r.get("ood_zig"),
-                    "ood_sqlite": r.get("ood_sqlite"),
-                    "val_mm": r.get("val_mm"),
-                    "val_classics": r.get("val_classics"),
-                    "era_rust": r.get("era_rust"),
                 }
-                for r in downsample_rows(ev_rows, 4000, "core4_bpb")
+                for r in pts_src
             ],
         }
 
     sel_dir = os.path.join(CKPT_ROOT, selected_run)
-    evals = all_evals_by_run.get(selected_run, [])
-    train_rows = CACHE.get_rows(os.path.join(sel_dir, "chronicle_log.jsonl"), is_eval=False)
-    log_tail = read_tail_lines(os.path.join(sel_dir, "service_stdout.log"), 32768)[-30:]
+    sel_evals = all_evals_by_run.get(selected_run, [])
+    sel_train = CACHE.get_rows(os.path.join(sel_dir, "chronicle_log.jsonl"), is_eval=False)
+    sel_meta = next(r for r in runs if r["id"] == selected_run)
 
-    last_train = train_rows[-1] if train_rows else {}
-    last_eval = evals[-1] if evals else {}
+    ev_nonzero = [r for r in sel_evals if r.get("step", 0) >= 1]
+    ev_ds = downsample_rows(ev_nonzero, max_pts=700, key="core4_bpb")
+    tr_ds = downsample_rows(sel_train, max_pts=700, key="ema_bpb")
 
-    tot_mb = last_train.get("tot_mb", last_eval.get("tot_mb", 0.0))
-    kbs = last_train.get("kbs", 0.0)
+    last_ev = sel_evals[-1] if sel_evals else {}
+    last_tr = sel_train[-1] if sel_train else {}
+    tot_mb = last_tr.get("tot_mb") or last_ev.get("tot_mb") or 0.0
+    kbs = last_tr.get("kbs", 0.0)
     rem_mb = max(0.0, TOTAL_CORPUS_MB - tot_mb)
-    eta_sec = (rem_mb * 1000.0 / kbs) if kbs > 1.0 else None
+    eta_hours = (rem_mb * 1000.0 / kbs / 3600.0) if (kbs > 1.0 and sel_meta["is_live"]) else None
 
-    # Apples-to-apples comparison at the exact same step against `D=256 L=4` (or `D=256 L=2` when viewing `D=256 L=4`):
-    ref_id = (
-        "v6_d256_l2_1state_chronicle"
-        if selected_run == "v6_d256_l4_1state_chronicle"
-        else "v6_d256_l4_1state_chronicle"
-    )
-    if ref_id not in all_evals_by_run:
-        ref_id = "v6_d256_l2_1state_chronicle"
-    same_step_cmp = None
-    if selected_run != ref_id and ref_id in all_evals_by_run and last_eval:
-        target_step = last_eval.get("step", -1)
-        ref_map = {r["step"]: r for r in all_evals_by_run[ref_id]}
-        ref_row = ref_map.get(target_step)
-        if ref_row:
-            same_step_cmp = {
-                "ref_short": RUN_META[ref_id]["short"],
-                "step": target_step,
-                "tot_mb": last_eval.get("tot_mb", 0.0),
-                "utc": last_eval.get("utc", ""),
-                "cur": {k: last_eval.get(k) for k in ("core4_bpb", "future_ood_bpb", "val_mm", "val_classics", "ood_zig", "ood_sqlite", "era_rust")},
-                "ref": {k: ref_row.get(k) for k in ("core4_bpb", "future_ood_bpb", "val_mm", "val_classics", "ood_zig", "ood_sqlite", "era_rust")},
-            }
-
-    records = {
-        k: best_of(evals, k)
-        for k in (
-            "core4_bpb",
-            "future_ood_bpb",
-            "near_5yr_bpb",
-            "val_mm",
-            "val_classics",
-            "ood_zig",
-            "ood_sqlite",
-            "era_rust",
-        )
-    }
-
-    sel_meta = next((r for r in runs if r["id"] == selected_run), runs[0])
     return {
-        "runs": runs,
-        "selected": selected_run,
-        "selected_meta": sel_meta,
+        "server_time": time.time(),
         "total_corpus_mb": TOTAL_CORPUS_MB,
-        "live": {
-            "step": last_train.get("step", last_eval.get("step", 0)),
-            "utc": last_train.get("utc", last_eval.get("utc", "birth")),
+        "selected": selected_run,
+        "meta": sel_meta,
+        "summary": {
+            "step": last_tr.get("step") or last_ev.get("step") or 0,
             "tot_mb": tot_mb,
-            "pct": round(100.0 * tot_mb / TOTAL_CORPUS_MB, 3),
-            "train_bpb": last_train.get("train_bpb"),
-            "ema_bpb": last_train.get("ema_bpb"),
-            "gnorm": last_train.get("gnorm"),
+            "pct": min(100.0, 100.0 * tot_mb / TOTAL_CORPUS_MB),
+            "utc": last_tr.get("utc") or last_ev.get("utc") or "birth",
+            "train_bpb": last_tr.get("train_bpb"),
+            "ema_bpb": last_tr.get("ema_bpb"),
+            "gnorm": last_tr.get("gnorm"),
             "kbs": kbs,
-            "mbs": round(kbs / 1000.0, 2),
-            "gb_hr": round((kbs / 1e6) * 3600.0, 2),
-            "eta_sec": eta_sec,
-            "eval_step": last_eval.get("step", 0),
-            "core4_bpb": last_eval.get("core4_bpb"),
-            "future_ood_bpb": last_eval.get("future_ood_bpb"),
-            "future_active": last_eval.get("future_active", 0),
-            "future_retired": last_eval.get("future_retired", 0),
-            "near_5yr_bpb": last_eval.get("near_5yr_bpb"),
+            "eta_hours": eta_hours,
+            "latest_eval": last_ev,
+            "best": {
+                "core4": best_of(sel_evals, "core4_bpb"),
+                "future_ood": best_of(sel_evals, "future_ood_bpb"),
+                "val_mm": best_of(sel_evals, "val_mm"),
+                "ood_zig": best_of(sel_evals, "ood_zig"),
+                "ood_sqlite": best_of(sel_evals, "ood_sqlite"),
+                "val_classics": best_of(sel_evals, "val_classics"),
+                "era_rust": best_of(sel_evals, "era_rust"),
+            },
         },
-        "same_step_cmp": same_step_cmp,
-        "records": records,
+        "evals": ev_ds,
+        "train": tr_ds,
         "overlays": overlays,
-        "evals": downsample_rows(evals, 4000, "core4_bpb"),
-        "train_curve": downsample_rows(train_rows, 1200, "ema_bpb"),
-        "train_recent": train_rows[-240:],
-        "log_tail": log_tail,
+        "leaderboard": leaderboard,
+        "tail": read_tail_lines(os.path.join(sel_dir, "service_stdout.log"), max_lines=45),
     }
 
 
-INDEX_HTML = r"""<!DOCTYPE html>
+HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Resolvent Transformer — Live Trajectory Observatory</title>
+<title>Resolvent Transformer — Training Observatory</title>
 <style>
   :root {
-    --bg: #070a10;
-    --panel: #0d131f;
-    --panel-2: #121a2a;
-    --border: #1e2b45;
-    --text: #e7eef8;
-    --muted: #8a9bb8;
-    --gold: #f5b942;
-    --cyan: #38bdf8;
-    --emerald: #34d399;
-    --rose: #fb7185;
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface-2: #171d2b;
+    --border: #222b3d;
+    --border-hi: #313f59;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --dim: #5d6c85;
+    --accent: #38bdf8;
+    --green: #34d399;
     --violet: #a78bfa;
-    --amber: #fb923c;
-    --lime: #a3e635;
+    --amber: #f5b942;
+    --rose: #fb7185;
+    --mono: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    margin: 0;
-    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-    background: radial-gradient(circle at 15% 0%, #101a30 0%, var(--bg) 58%);
+    background: var(--bg);
     color: var(--text);
-    line-height: 1.4;
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
   }
-  header {
-    position: sticky; top: 0; z-index: 30;
-    background: rgba(7, 10, 16, 0.92);
-    backdrop-filter: blur(10px);
-    border-bottom: 1px solid var(--border);
-    padding: 11px 20px;
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  .wrap { max-width: 1520px; margin: 0 auto; padding: 18px 22px 40px; }
+
+  /* Header */
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 14px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .pulse-dot {
-    width: 10px; height: 10px; border-radius: 50%;
-    background: var(--emerald); box-shadow: 0 0 10px var(--emerald);
-    animation: pulse 1.6s infinite;
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand h1 { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+    border-radius: 999px; font-size: 11px; font-weight: 600; letter-spacing: 0.03em;
+    border: 1px solid var(--border-hi); background: var(--surface-2); color: var(--muted);
   }
-  .pulse-dot.idle { background: var(--cyan); box-shadow: none; animation: none; }
-  @keyframes pulse {
-    0%, 100% { opacity: 1; transform: scale(1); }
-    50% { opacity: 0.4; transform: scale(0.82); }
+  .pill.live { border-color: rgba(52,211,153,.4); background: rgba(52,211,153,.1); color: var(--green); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
+  .pill.live .dot { background: var(--green); box-shadow: 0 0 8px var(--green); animation: pulse 1.8s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  select, .seg-btn {
+    background: var(--surface); color: var(--text); border: 1px solid var(--border-hi);
+    border-radius: 7px; padding: 6px 10px; font-size: 12px; font-family: var(--sans);
+    cursor: pointer; outline: none;
   }
-  .brand h1 { font-size: 15px; font-weight: 700; margin: 0; }
-  .brand .sub { font-size: 12px; color: var(--muted); }
-  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
-  .btn-group {
-    display: inline-flex; background: var(--panel);
-    border: 1px solid var(--border); border-radius: 7px; overflow: hidden;
+  select:hover, .seg-btn:hover { border-color: var(--accent); }
+  .seg { display: inline-flex; background: var(--surface); border: 1px solid var(--border-hi); border-radius: 7px; overflow: hidden; }
+  .seg button {
+    background: transparent; border: none; color: var(--muted); padding: 6px 10px;
+    font-size: 11.5px; font-weight: 500; cursor: pointer;
   }
-  button {
-    background: transparent; color: var(--muted); border: none;
-    padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
-    transition: background 0.14s, color 0.14s;
+  .seg button.active { background: var(--surface-2); color: var(--accent); font-weight: 600; }
+  .slider-box {
+    display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px;
+    background: var(--surface); border: 1px solid var(--border-hi); border-radius: 7px;
+    font-size: 11.5px; color: var(--muted);
   }
-  button:hover { color: var(--text); background: rgba(255,255,255,0.05); }
-  button.active { background: #1e3050; color: #fff; }
-  .live-badge {
-    display: inline-block; width: 6px; height: 6px; border-radius: 50%;
-    background: var(--emerald); margin-right: 5px; vertical-align: middle;
+  .slider-box input { width: 78px; accent-color: var(--accent); cursor: pointer; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  /* Progress strip */
+  .prog-bar-card {
+    margin-top: 14px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 16px;
   }
-  main {
-    max-width: 1660px; margin: 0 auto; padding: 15px 20px 36px;
-    display: flex; flex-direction: column; gap: 14px;
+  .prog-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+  .prog-title { font-size: 12px; color: var(--muted); }
+  .prog-title strong { color: var(--text); font-weight: 600; }
+  .prog-track { width: 100%; height: 7px; background: #0c1018; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+  .prog-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #34d399); border-radius: 999px; transition: width 0.4s ease; }
+
+  /* KPI Grid */
+  .kpis {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 12px; margin-top: 14px;
   }
-  .prog-bar-wrap {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 9px;
-    padding: 8px 14px; display: flex; align-items: center; gap: 14px;
-  }
-  .prog-track {
-    flex: 1; height: 8px; background: #090e17; border-radius: 99px; overflow: hidden;
-    border: 1px solid rgba(255,255,255,0.06);
-  }
-  .prog-fill {
-    height: 100%; width: 0%;
-    background: linear-gradient(90deg, var(--cyan), var(--emerald));
-    transition: width 0.35s ease;
-  }
-  .prog-txt { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .kpi-grid {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px;
-  }
+  @media (max-width: 1100px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .kpi {
-    background: linear-gradient(180deg, var(--panel-2), var(--panel));
-    border: 1px solid var(--border); border-radius: 10px; padding: 10px 13px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 13px 15px; display: flex; flex-direction: column; gap: 4px;
   }
-  .kpi .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.55px; color: var(--muted); }
-  .kpi .val { font-size: 19px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
-  .kpi .hint { font-size: 11px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
-  .good { color: var(--emerald); }
-  .bad { color: var(--rose); }
-  .chart-grid {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px;
+  .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; }
+  .kpi-val { font-size: 23px; font-weight: 700; letter-spacing: -0.02em; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+  .kpi-sub .good { color: var(--green); font-weight: 600; }
+  .kpi-sub .hi { color: var(--accent); font-weight: 600; }
+
+  /* Overlay chip bar */
+  .overlay-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
+    margin-top: 16px; padding: 9px 12px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 9px;
   }
-  @media (max-width: 1120px) { .chart-grid { grid-template-columns: 1fr; } }
+  .overlay-bar .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-right: 4px; font-weight: 600; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 6px;
+    border: 1px solid var(--border-hi); background: var(--bg); color: var(--muted);
+    font-size: 11.5px; cursor: pointer; user-select: none; transition: all .15s;
+  }
+  .chip.on { background: var(--surface-2); color: var(--text); border-color: var(--chip-c, var(--accent)); }
+  .chip .sw { width: 8px; height: 8px; border-radius: 2px; background: var(--chip-c, var(--accent)); }
+
+  /* 2x2 Charts */
+  .charts {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px; margin-top: 14px;
+  }
+  @media (max-width: 1050px) { .charts { grid-template-columns: 1fr; } }
   .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 11px;
-    padding: 13px 15px; display: flex; flex-direction: column; gap: 8px; position: relative;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
   }
-  .card-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
-  .card-title { font-size: 13.5px; font-weight: 700; }
-  .card-sub { font-size: 11.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .legend { display: flex; flex-wrap: wrap; gap: 6px; }
-  .leg-pill {
-    display: inline-flex; align-items: center; gap: 5px;
-    font-size: 11px; padding: 2px 7px; border-radius: 99px;
-    background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08);
-    cursor: pointer; user-select: none; font-variant-numeric: tabular-nums;
-  }
-  .leg-pill.off { opacity: 0.3; text-decoration: line-through; }
-  .swatch { width: 8px; height: 8px; border-radius: 50%; }
-  .canvas-wrap { position: relative; width: 100%; height: 295px; }
+  .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .card-title { font-size: 13px; font-weight: 600; color: var(--text); }
+  .card-note { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--muted); }
+  .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .legend-sw { width: 10px; height: 3px; border-radius: 2px; }
+  .canvas-box { position: relative; width: 100%; height: 265px; }
   canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+
+  /* Decade pills */
+  .decades { display: flex; flex-wrap: wrap; gap: 6px; }
+  .dec-pill {
+    padding: 3px 8px; border-radius: 5px; background: var(--bg); border: 1px solid var(--border);
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+  .dec-pill strong { color: var(--text); }
+
+  /* Bottom tabs (Leaderboard / Live Log) */
+  .tabs-card { margin-top: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .tab-bar { display: flex; border-bottom: 1px solid var(--border); background: var(--surface-2); padding: 0 12px; gap: 4px; }
+  .tab-btn {
+    background: transparent; border: none; border-bottom: 2px solid transparent;
+    color: var(--muted); padding: 10px 14px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .tab-pane { padding: 14px 16px; display: none; }
+  .tab-pane.active { display: block; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th {
+    text-align: left; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em;
+    color: var(--muted); padding: 8px 10px; border-bottom: 1px solid var(--border); font-weight: 600;
+  }
+  td { padding: 8px 10px; border-bottom: 1px solid rgba(34,43,61,.55); font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  td.name-col { font-family: var(--sans); font-weight: 500; }
+  tr.run-row { cursor: pointer; transition: background .12s; }
+  tr.run-row:hover { background: var(--surface-2); }
+  tr.run-row.selected { background: rgba(56,189,248,.08); }
+  .log-box {
+    background: #080a0f; border: 1px solid var(--border); border-radius: 7px;
+    padding: 12px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+    color: #b7c5dc; max-height: 340px; overflow-y: auto; white-space: pre;
+  }
   .tooltip {
-    position: absolute; pointer-events: none;
-    background: rgba(8, 12, 20, 0.96); border: 1px solid #324870;
-    border-radius: 8px; padding: 8px 10px; font-size: 11.5px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    color: var(--text); box-shadow: 0 8px 24px rgba(0,0,0,0.55);
-    z-index: 20; display: none; white-space: nowrap;
+    position: fixed; pointer-events: none; z-index: 99; display: none;
+    background: rgba(11,14,20,.95); border: 1px solid var(--border-hi);
+    border-radius: 7px; padding: 8px 10px; font-family: var(--mono); font-size: 11px;
+    color: var(--text); box-shadow: 0 10px 28px rgba(0,0,0,.55); min-width: 170px;
   }
-  .bottom-grid {
-    display: grid; grid-template-columns: 1.05fr 1.25fr; gap: 14px;
-  }
-  @media (max-width: 1120px) { .bottom-grid { grid-template-columns: 1fr; } }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid rgba(255,255,255,0.06); }
-  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
-  pre.logbox {
-    margin: 0; background: #06090f; border: 1px solid var(--border); border-radius: 8px;
-    padding: 10px 12px; font-size: 11px; line-height: 1.45;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    color: #c8d6eb; max-height: 330px; overflow-y: auto; white-space: pre-wrap; word-break: break-all;
-  }
+  .tt-head { color: var(--muted); margin-bottom: 4px; border-bottom: 1px solid var(--border); padding-bottom: 3px; }
+  .tt-row { display: flex; justify-content: space-between; gap: 14px; margin-top: 2px; }
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">
-    <div id="pulseDot" class="pulse-dot"></div>
-    <div>
-      <h1>Resolvent Transformer — Live Trajectory Observatory</h1>
-      <div id="brandSub" class="sub">1 Indivisible L.h · B=1 Unified Chronological Stream · Pure Zig sm_120a</div>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <h1>Resolvent Transformer Observatory</h1>
+      <span id="liveBadge" class="pill"><span class="dot"></span><span id="liveText">IDLE</span></span>
+      <span id="runDesc" class="card-note"></span>
     </div>
-  </div>
-  <div class="controls">
-    <div id="runTabs" class="btn-group"></div>
-    <div class="btn-group">
-      <button id="xGb" class="active" onclick="setXMode('gb')">X: Ingested GB</button>
-      <button id="xStep" onclick="setXMode('step')">X: Step</button>
-    </div>
-    <div class="btn-group">
-      <button id="smBoth" class="active" onclick="setSmooth('both')">Raw + Trend</button>
-      <button id="smRaw" onclick="setSmooth('raw')">Raw Only</button>
-      <button id="smMed" onclick="setSmooth('med')">Trend (Med-15)</button>
-    </div>
-    <div class="btn-group">
-      <button id="zoomBtn" class="active" onclick="toggleSkipBirth()">Zoom (&lt; 5.5 BPB)</button>
-      <button id="rangeAll" class="active" onclick="setRange(0)">Full</button>
-      <button id="range200" onclick="setRange(200)">Last 200 Evals</button>
-      <button id="range60" onclick="setRange(60)">Last 60 Evals</button>
-    </div>
-    <div class="btn-group">
-      <button id="liveBtn" class="active" onclick="toggleLive()">Live (2s)</button>
-    </div>
-  </div>
-</header>
-
-<main>
-  <div class="prog-bar-wrap">
-    <div class="prog-txt" id="progLeft">0.000 / 60.827 GB (0.00%)</div>
-    <div class="prog-track"><div class="prog-fill" id="progFill"></div></div>
-    <div class="prog-txt" id="progRight">ETA: --</div>
-  </div>
-
-  <div class="kpi-grid" id="kpiGrid"></div>
-
-  <div class="chart-grid">
-    <div class="card">
-      <div class="card-head">
-        <div class="card-title">1. Scale &amp; Depth Head-to-Head Overlay (Core4 Held-Out BPB)</div>
-        <div class="card-sub" id="subChart1">Lower is better · Exact same chronological byte</div>
+    <div class="controls">
+      <select id="runSelect"></select>
+      <div class="seg" id="scaleSeg">
+        <button data-scale="log" class="active">Log MB</button>
+        <button data-scale="linear">Linear MB</button>
       </div>
-      <div class="legend" id="leg1"></div>
-      <div class="canvas-wrap"><canvas id="cv1"></canvas><div class="tooltip" id="tt1"></div></div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <div class="card-title">2. Held-Out 5-Pillar Trajectory (Zero-Leakage Forked L.h)</div>
-        <div class="card-sub" id="subChart2">Core4 = mean(mm, classics, zig, sqlite)</div>
+      <div class="slider-box">
+        <span>EMA</span>
+        <input id="emaSlider" type="range" min="0" max="0.92" step="0.04" value="0.60" />
+        <span id="emaVal" class="mono">0.60</span>
       </div>
-      <div class="legend" id="leg2"></div>
-      <div class="canvas-wrap"><canvas id="cv2"></canvas><div class="tooltip" id="tt2"></div></div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <div class="card-title">3. Receding-Horizon Future-OOD &amp; Decades (1970s → 2020s)</div>
-        <div class="card-sub" id="subChart3">60 strictly-future probes · Decades retire as u_cur passes</div>
-      </div>
-      <div class="legend" id="leg3"></div>
-      <div class="canvas-wrap"><canvas id="cv3"></canvas><div class="tooltip" id="tt3"></div></div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <div class="card-title">4. Live Stream Training BPB &amp; EMA (Chronological Pipe)</div>
-        <div class="card-sub" id="subChart4">Per-step Softmax Cross-Entropy</div>
-      </div>
-      <div class="legend" id="leg4"></div>
-      <div class="canvas-wrap"><canvas id="cv4"></canvas><div class="tooltip" id="tt4"></div></div>
     </div>
   </div>
 
-  <div class="bottom-grid">
-    <div class="card">
-      <div class="card-head">
-        <div class="card-title">Same-Byte Head-to-Head Delta &amp; All-Time Records</div>
-        <div class="card-sub" id="cmpSub"></div>
+  <div class="prog-bar-card">
+    <div class="prog-top">
+      <div class="prog-title">
+        Chronicle Timeline (<span class="mono">1962 → 2026</span>) · Current Era: <strong id="utcNow" class="mono">—</strong>
       </div>
-      <table id="recTable"></table>
+      <div class="prog-title mono" id="progNums">— / 60,827 MB (0.00%)</div>
     </div>
-    <div class="card">
-      <div class="card-head">
-        <div class="card-title">Live Trainer Telemetry Tail (service_stdout.log)</div>
-        <div class="card-sub" id="logSub"></div>
-      </div>
-      <pre class="logbox" id="logBox">Loading...</pre>
+    <div class="prog-track"><div id="progFill" class="prog-fill" style="width:0%"></div></div>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi">
+      <div class="kpi-label">Core4 BPB (Held-Out)</div>
+      <div class="kpi-val" id="kCore4" style="color:var(--accent)">—</div>
+      <div class="kpi-sub" id="kCore4Sub">best —</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Future-OOD BPB</div>
+      <div class="kpi-val" id="kOod" style="color:var(--violet)">—</div>
+      <div class="kpi-sub" id="kOodSub">best —</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Train EMA / Grad Norm</div>
+      <div class="kpi-val" id="kTrain" style="color:var(--green)">—</div>
+      <div class="kpi-sub" id="kTrainSub">gnorm —</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Throughput &amp; ETA</div>
+      <div class="kpi-val" id="kSpeed">—</div>
+      <div class="kpi-sub" id="kSpeedSub">ETA —</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Best Pillars (BPB)</div>
+      <div class="kpi-val" id="kPillarTop" style="font-size:17px; padding-top:4px;">—</div>
+      <div class="kpi-sub" id="kPillarSub">—</div>
     </div>
   </div>
-</main>
+
+  <div class="overlay-bar" id="overlayBar">
+    <span class="lbl">Compare Runs:</span>
+  </div>
+
+  <div class="charts">
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">Core4 BPB — Run Comparison</div>
+        <div class="card-note" id="c1Note">Lower is better</div>
+      </div>
+      <div class="legend" id="c1Legend"></div>
+      <div class="canvas-box"><canvas id="chartCore4"></canvas></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">5-Pillar Held-Out Breakdown</div>
+        <div class="card-note" id="c2Note">mm · zig · sqlite · classics · rust</div>
+      </div>
+      <div class="legend" id="c2Legend"></div>
+      <div class="canvas-box"><canvas id="chartPillars"></canvas></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">Receding-Horizon Future-OOD (Zero Leakage)</div>
+        <div class="card-note" id="c3Note">AllFuture · Code · ML · Near5y</div>
+      </div>
+      <div class="legend" id="c3Legend"></div>
+      <div class="canvas-box"><canvas id="chartOod"></canvas></div>
+      <div class="decades" id="decadePills"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">Training Dynamics (EMA BPB &amp; Grad Norm)</div>
+        <div class="card-note" id="c4Note">Streaming health</div>
+      </div>
+      <div class="legend" id="c4Legend"></div>
+      <div class="canvas-box"><canvas id="chartTrain"></canvas></div>
+    </div>
+  </div>
+
+  <div class="tabs-card">
+    <div class="tab-bar">
+      <button class="tab-btn active" data-tab="lb">Run Leaderboard</button>
+      <button class="tab-btn" data-tab="log">Live Stdout Tail</button>
+    </div>
+    <div class="tab-pane active" id="pane-lb">
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>Run</th><th>Params</th><th>Optimizer</th><th>Progress</th><th>Era</th>
+              <th>Cur Core4</th><th>Best Core4</th><th>Best OOD</th><th>Best mm</th><th>Best sqlite</th><th>Speed</th>
+            </tr>
+          </thead>
+          <tbody id="lbBody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="tab-pane" id="pane-log">
+      <div class="log-box" id="logBox">Loading...</div>
+    </div>
+  </div>
+</div>
+
+<div id="tooltip" class="tooltip"></div>
 
 <script>
 let STATE = null;
-let selectedRun = null;
-let xMode = "gb";
-let smoothMode = "both";
-let skipBirth = true;
-let tailCount = 0;
-let liveOn = true;
-const hiddenSeries = {};
+let SELECTED_RUN = null;
+let X_SCALE = "log";
+let EMA_ALPHA = 0.60;
+let VISIBLE_OVERLAYS = new Set();
+let OVERLAY_INIT = false;
 
-function setSmooth(m) {
-  smoothMode = m;
-  document.getElementById("smBoth").classList.toggle("active", m === "both");
-  document.getElementById("smRaw").classList.toggle("active", m === "raw");
-  document.getElementById("smMed").classList.toggle("active", m === "med");
-  renderAll();
+const fmt = (v, d=4) => (v == null || !isFinite(v)) ? "—" : Number(v).toFixed(d);
+const fmtMB = (mb) => mb >= 1024 ? (mb/1024).toFixed(2) + " GB" : mb.toFixed(1) + " MB";
+
+function smoothSeries(pts, alpha) {
+  if (!alpha || alpha <= 0 || pts.length < 2) return pts;
+  const out = [];
+  let acc = null;
+  for (const p of pts) {
+    if (p.y == null || !isFinite(p.y)) continue;
+    acc = (acc == null) ? p.y : (alpha * acc + (1 - alpha) * p.y);
+    out.push({ x: p.x, y: acc, raw: p.y, meta: p.meta });
+  }
+  return out;
 }
 
-function rollingMedianPts(pts, win) {
-  const half = Math.floor(win / 2);
-  return pts.map((p, idx) => {
-    if (p.y == null || !isFinite(p.y)) return p;
-    const vals = [];
-    const lo = Math.max(0, idx - half);
-    const hi = Math.min(pts.length - 1, idx + half);
-    for (let j = lo; j <= hi; j++) {
-      const yj = pts[j].y;
-      if (yj != null && isFinite(yj)) vals.push(yj);
+function drawChart(canvasId, seriesList, opts = {}) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(300, Math.floor(rect.width));
+  const H = Math.max(180, Math.floor(rect.height));
+  if (canvas.width !== Math.floor(W * dpr) || canvas.height !== Math.floor(H * dpr)) {
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  const pad = { l: 48, r: 16, t: 10, b: 26 };
+  const pw = W - pad.l - pad.r;
+  const ph = H - pad.t - pad.b;
+
+  const isLogX = (opts.xScale || X_SCALE) === "log";
+  const tx = (x) => isLogX ? Math.log10(Math.max(1, x)) : x;
+
+  let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+  const prepared = seriesList.map(s => {
+    const clean = (s.pts || []).filter(p => p.x != null && p.y != null && isFinite(p.x) && isFinite(p.y));
+    const sm = s.noSmooth ? clean : smoothSeries(clean, EMA_ALPHA);
+    for (const p of sm) {
+      const xv = tx(p.x);
+      if (xv < xMin) xMin = xv;
+      if (xv > xMax) xMax = xv;
+      if (p.y < yMin) yMin = p.y;
+      if (p.y > yMax) yMax = p.y;
     }
-    if (!vals.length) return p;
-    vals.sort((a, b) => a - b);
-    const mid = Math.floor(vals.length / 2);
-    const med = (vals.length % 2 === 1) ? vals[mid] : 0.5 * (vals[mid - 1] + vals[mid]);
-    return { ...p, y: med, rawY: p.y };
+    return { ...s, clean, sm };
   });
+
+  if (!isFinite(xMin) || !isFinite(yMin)) {
+    ctx.fillStyle = "#5d6c85";
+    ctx.font = "12px Inter, sans-serif";
+    ctx.fillText("Waiting for eval checkpoints...", pad.l + 12, pad.t + 28);
+    return;
+  }
+  if (xMax <= xMin) xMax = xMin + 1;
+  if (opts.yMin != null) yMin = Math.min(yMin, opts.yMin);
+  if (opts.yCap != null) yMax = Math.min(yMax, opts.yCap);
+  const ySpan = Math.max(0.05, yMax - yMin);
+  yMin = Math.max(0, yMin - ySpan * 0.08);
+  yMax = yMax + ySpan * 0.08;
+
+  const px = (x) => pad.l + ((tx(x) - xMin) / (xMax - xMin)) * pw;
+  const py = (y) => pad.t + (1 - (Math.min(yMax, Math.max(yMin, y)) - yMin) / (yMax - yMin)) * ph;
+
+  // Grid Y
+  ctx.strokeStyle = "#1d2536";
+  ctx.lineWidth = 1;
+  ctx.font = "10.5px ui-monospace, monospace";
+  ctx.fillStyle = "#6e7f9c";
+  const yTicks = 5;
+  for (let i = 0; i <= yTicks; i++) {
+    const yv = yMin + (i / yTicks) * (yMax - yMin);
+    const yy = py(yv);
+    ctx.beginPath(); ctx.moveTo(pad.l, yy); ctx.lineTo(W - pad.r, yy); ctx.stroke();
+    ctx.fillText(yv.toFixed(yv >= 10 ? 1 : 2), 6, yy + 3.5);
+  }
+
+  // Grid X
+  const xTicks = 5;
+  for (let i = 0; i <= xTicks; i++) {
+    const xv = xMin + (i / xTicks) * (xMax - xMin);
+    const xx = pad.l + (i / xTicks) * pw;
+    ctx.beginPath(); ctx.moveTo(xx, pad.t); ctx.lineTo(xx, H - pad.b); ctx.stroke();
+    const mb = isLogX ? Math.pow(10, xv) : xv;
+    const lbl = mb >= 1000 ? (mb/1024).toFixed(1) + "G" : Math.round(mb) + "M";
+    ctx.fillText(lbl, xx - 12, H - 8);
+  }
+
+  // Draw faint raw curves when EMA > 0, then crisp smoothed curves
+  for (const s of prepared) {
+    if (s.sm.length < 2) continue;
+    if (EMA_ALPHA > 0 && !s.noSmooth && s.clean.length >= 2) {
+      ctx.save();
+      ctx.strokeStyle = s.color;
+      ctx.globalAlpha = 0.16;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      s.clean.forEach((p, idx) => {
+        const x = px(p.x), y = py(p.y);
+        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.save();
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = s.width || 2;
+    if (s.dashed) ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    s.sm.forEach((p, idx) => {
+      const x = px(p.x), y = py(p.y);
+      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    // End dot
+    const last = s.sm[s.sm.length - 1];
+    ctx.fillStyle = s.color;
+    ctx.beginPath(); ctx.arc(px(last.x), py(last.y), 3, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  // Hover handler
+  canvas._chartMeta = { pad, pw, ph, xMin, xMax, yMin, yMax, isLogX, prepared, px, py };
+  if (!canvas._bound) {
+    canvas._bound = true;
+    const tt = document.getElementById("tooltip");
+    canvas.addEventListener("mousemove", (e) => {
+      const m = canvas._chartMeta;
+      if (!m) return;
+      const r = canvas.getBoundingClientRect();
+      const mx = e.clientX - r.left;
+      if (mx < m.pad.l || mx > r.width - m.pad.r) { tt.style.display = "none"; return; }
+      const frac = (mx - m.pad.l) / m.pw;
+      const targetXv = m.xMin + frac * (m.xMax - m.xMin);
+      const targetMB = m.isLogX ? Math.pow(10, targetXv) : targetXv;
+      let rows = [];
+      let refUtc = "";
+      for (const s of m.prepared) {
+        if (!s.sm.length) continue;
+        let best = s.sm[0], bestD = Infinity;
+        for (const p of s.sm) {
+          const d = Math.abs((m.isLogX ? Math.log10(Math.max(1, p.x)) : p.x) - targetXv);
+          if (d < bestD) { bestD = d; best = p; }
+        }
+        if (bestD < (m.xMax - m.xMin) * 0.12) {
+          if (!refUtc && best.meta && best.meta.utc) refUtc = best.meta.utc;
+          rows.push(`<div class="tt-row"><span style="color:${s.color}">■ ${s.label}</span><span>${best.y.toFixed(4)}</span></div>`);
+        }
+      }
+      if (!rows.length) { tt.style.display = "none"; return; }
+      tt.innerHTML = `<div class="tt-head">${fmtMB(targetMB)}${refUtc ? " · " + refUtc.slice(0,10) : ""}</div>` + rows.join("");
+      tt.style.display = "block";
+      tt.style.left = Math.min(window.innerWidth - 220, e.clientX + 14) + "px";
+      tt.style.top = Math.max(10, e.clientY - 12) + "px";
+    });
+    canvas.addEventListener("mouseleave", () => { document.getElementById("tooltip").style.display = "none"; });
+  }
 }
 
-function fmtEta(sec) {
-  if (sec == null || !isFinite(sec)) return "done / idle";
-  if (sec <= 1) return "complete";
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = Math.floor(sec % 60);
-  return h > 0 ? `${h}h ${m}m ${s}s` : `${m}m ${s}s`;
+function renderLegend(id, items) {
+  document.getElementById(id).innerHTML = items.map(it =>
+    `<span class="legend-item"><span class="legend-sw" style="background:${it.color}"></span>${it.label}</span>`
+  ).join("");
 }
 
-function fmtBpb(v) {
-  return (v == null || !isFinite(v)) ? "—" : Number(v).toFixed(4);
+function renderAll() {
+  if (!STATE || !STATE.selected) return;
+  const s = STATE.summary;
+  const m = STATE.meta;
+  const ev = s.latest_eval || {};
+
+  // Header & live badge
+  const badge = document.getElementById("liveBadge");
+  badge.className = "pill" + (m.is_live ? " live" : "");
+  document.getElementById("liveText").textContent = m.is_live ? "LIVE" : "SAVED";
+  document.getElementById("runDesc").textContent = m.desc || "";
+
+  // Selector
+  const sel = document.getElementById("runSelect");
+  if (sel.options.length !== STATE.leaderboard.length) {
+    sel.innerHTML = STATE.leaderboard.map(r =>
+      `<option value="${r.id}">${r.is_live ? "● " : ""}${r.short} (${fmtMB(r.tot_mb)})</option>`
+    ).join("");
+  }
+  sel.value = STATE.selected;
+
+  // Default overlays: Selected run + completed 60.8GB baseline
+  if (!OVERLAY_INIT) {
+    OVERLAY_INIT = true;
+    VISIBLE_OVERLAYS.add(STATE.selected);
+    if (STATE.overlays["altm64_d512_l4_radam_chronicle"]) {
+      VISIBLE_OVERLAYS.add("altm64_d512_l4_radam_chronicle");
+    }
+  } else {
+    VISIBLE_OVERLAYS.add(STATE.selected);
+  }
+
+  // Progress bar
+  document.getElementById("utcNow").textContent = s.utc || "—";
+  document.getElementById("progNums").textContent =
+    `step ${Number(s.step||0).toLocaleString()} · ${fmtMB(s.tot_mb||0)} / 60.83 GB (${(s.pct||0).toFixed(2)}%)`;
+  document.getElementById("progFill").style.width = `${(s.pct||0).toFixed(2)}%`;
+
+  // KPIs
+  document.getElementById("kCore4").textContent = fmt(ev.core4_bpb);
+  const bc4 = s.best.core4;
+  document.getElementById("kCore4Sub").innerHTML = bc4
+    ? `best <span class="good">${fmt(bc4.val)}</span> @ ${fmtMB(bc4.tot_mb)}`
+    : "best —";
+
+  document.getElementById("kOod").textContent = fmt(ev.future_ood_bpb);
+  const bood = s.best.future_ood;
+  document.getElementById("kOodSub").innerHTML = bood
+    ? `best <span class="hi">${fmt(bood.val)}</span> · Code ${fmt(ev.future_code_bpb,2)} / ML ${fmt(ev.future_ml_bpb,2)}`
+    : "all probes retired";
+
+  document.getElementById("kTrain").textContent = fmt(s.ema_bpb);
+  document.getElementById("kTrainSub").textContent = `raw ${fmt(s.train_bpb)} · gnorm ${fmt(s.gnorm, 2)}`;
+
+  document.getElementById("kSpeed").textContent = s.kbs ? `${s.kbs.toFixed(1)} KB/s` : "—";
+  document.getElementById("kSpeedSub").textContent = s.eta_hours != null
+    ? `~${s.eta_hours.toFixed(1)}h left (${(s.eta_hours/8).toFixed(1)} nights @ 8h)`
+    : (s.pct >= 99.9 ? "100% Complete" : "Idle / Saved");
+
+  document.getElementById("kPillarTop").textContent =
+    `mm ${fmt(s.best.val_mm?.val,2)} · sql ${fmt(s.best.ood_sqlite?.val,2)}`;
+  document.getElementById("kPillarSub").textContent =
+    `zig ${fmt(s.best.ood_zig?.val,2)} · cls ${fmt(s.best.val_classics?.val,2)} · rs ${fmt(s.best.era_rust?.val,2)}`;
+
+  // Overlay chips
+  const bar = document.getElementById("overlayBar");
+  bar.innerHTML = `<span class="lbl">Compare Runs:</span>` + STATE.leaderboard.map(r => {
+    const on = VISIBLE_OVERLAYS.has(r.id);
+    return `<span class="chip ${on ? "on" : ""}" style="--chip-c:${r.color}" data-rid="${r.id}">
+      <span class="sw"></span>${r.short}
+    </span>`;
+  }).join("");
+  bar.querySelectorAll(".chip").forEach(el => {
+    el.onclick = () => {
+      const rid = el.dataset.rid;
+      if (VISIBLE_OVERLAYS.has(rid) && VISIBLE_OVERLAYS.size > 1) VISIBLE_OVERLAYS.delete(rid);
+      else VISIBLE_OVERLAYS.add(rid);
+      renderAll();
+    };
+  });
+
+  // Chart 1: Core4 Comparison
+  const c1Series = [];
+  for (const r of STATE.leaderboard) {
+    if (!VISIBLE_OVERLAYS.has(r.id)) continue;
+    const ov = STATE.overlays[r.id];
+    if (!ov || !ov.points.length) continue;
+    c1Series.push({
+      label: r.short,
+      color: r.color,
+      width: r.id === STATE.selected ? 2.5 : 1.7,
+      dashed: r.id !== STATE.selected,
+      pts: ov.points.map(p => ({ x: p.tot_mb, y: p.core4_bpb, meta: p })),
+    });
+  }
+  renderLegend("c1Legend", c1Series);
+  drawChart("chartCore4", c1Series);
+
+  // Chart 2: 5-Pillar Breakdown
+  const evs = STATE.evals || [];
+  const c2Series = [
+    { label: "mm (ML/Math)", color: "#38bdf8", pts: evs.map(r => ({ x: r.tot_mb, y: r.val_mm, meta: r })) },
+    { label: "sqlite (C)",   color: "#34d399", pts: evs.map(r => ({ x: r.tot_mb, y: r.ood_sqlite, meta: r })) },
+    { label: "zig",          color: "#f5b942", pts: evs.map(r => ({ x: r.tot_mb, y: r.ood_zig, meta: r })) },
+    { label: "classics",     color: "#a78bfa", pts: evs.map(r => ({ x: r.tot_mb, y: r.val_classics, meta: r })) },
+    { label: "rust",         color: "#fb7185", pts: evs.map(r => ({ x: r.tot_mb, y: r.era_rust, meta: r })) },
+  ];
+  renderLegend("c2Legend", c2Series);
+  drawChart("chartPillars", c2Series);
+
+  // Chart 3: Future-OOD
+  const c3Series = [
+    { label: "AllFuture", color: "#a78bfa", width: 2.3, pts: evs.map(r => ({ x: r.tot_mb, y: r.future_ood_bpb, meta: r })) },
+    { label: "Code OOD",  color: "#38bdf8", pts: evs.map(r => ({ x: r.tot_mb, y: r.future_code_bpb, meta: r })) },
+    { label: "ML OOD",    color: "#f5b942", pts: evs.map(r => ({ x: r.tot_mb, y: r.future_ml_bpb, meta: r })) },
+    { label: "Near 5y",   color: "#34d399", dashed: true, pts: evs.map(r => ({ x: r.tot_mb, y: r.near_5yr_bpb, meta: r })) },
+  ];
+  renderLegend("c3Legend", c3Series);
+  drawChart("chartOod", c3Series);
+
+  const decNames = [["dec_70s","70s"],["dec_80s","80s"],["dec_90s","90s"],["dec_00s","00s"],["dec_10s","10s"],["dec_20s","20s"]];
+  document.getElementById("decadePills").innerHTML = decNames.map(([k, lbl]) => {
+    const v = ev[k];
+    return `<span class="dec-pill">${lbl}: <strong>${v != null ? v.toFixed(2) : "done"}</strong></span>`;
+  }).join("");
+
+  // Chart 4: Train EMA & Grad Norm
+  const trs = STATE.train || [];
+  const c4Series = [
+    { label: "Train EMA BPB", color: "#34d399", width: 2.2, pts: trs.map(r => ({ x: r.tot_mb, y: r.ema_bpb, meta: r })) },
+    { label: "Grad Norm (clipped ≤12)", color: "#fb7185", width: 1.4, dashed: true, pts: trs.map(r => ({ x: r.tot_mb, y: r.gnorm != null ? Math.min(12, r.gnorm) : null, meta: r })) },
+  ];
+  renderLegend("c4Legend", c4Series);
+  drawChart("chartTrain", c4Series);
+
+  // Leaderboard table
+  document.getElementById("lbBody").innerHTML = STATE.leaderboard.map(r => `
+    <tr class="run-row ${r.id === STATE.selected ? "selected" : ""}" data-rid="${r.id}">
+      <td class="name-col"><span style="color:${r.color};margin-right:6px;">●</span>${r.short}${r.is_live ? ' <span style="color:var(--green);font-size:10px;font-weight:700">LIVE</span>' : ''}</td>
+      <td>${r.params}</td>
+      <td class="name-col" style="color:var(--muted)">${r.opt}</td>
+      <td>${fmtMB(r.tot_mb)} (${r.pct.toFixed(1)}%)</td>
+      <td>${(r.utc||"—").slice(0,10)}</td>
+      <td>${fmt(r.cur_core4)}</td>
+      <td style="color:var(--green);font-weight:600">${fmt(r.best_core4)}</td>
+      <td style="color:var(--violet)">${fmt(r.best_ood)}</td>
+      <td>${fmt(r.best_mm,3)}</td>
+      <td>${fmt(r.best_sqlite,3)}</td>
+      <td>${r.kbs ? r.kbs.toFixed(0) + " KB/s" : "—"}</td>
+    </tr>
+  `).join("");
+  document.querySelectorAll("tr.run-row").forEach(tr => {
+    tr.onclick = () => { SELECTED_RUN = tr.dataset.rid; VISIBLE_OVERLAYS.add(SELECTED_RUN); poll(); };
+  });
+
+  // Live Log
+  const lb = document.getElementById("logBox");
+  const atBot = (lb.scrollTop + lb.clientHeight >= lb.scrollHeight - 24);
+  lb.textContent = (STATE.tail || []).join("\n");
+  if (atBot) lb.scrollTop = lb.scrollHeight;
 }
 
-function setXMode(m) {
-  xMode = m;
-  document.getElementById("xGb").classList.toggle("active", m === "gb");
-  document.getElementById("xStep").classList.toggle("active", m === "step");
-  renderAll();
-}
-
-function toggleSkipBirth() {
-  skipBirth = !skipBirth;
-  document.getElementById("zoomBtn").classList.toggle("active", skipBirth);
-  renderAll();
-}
-
-function setRange(n) {
-  tailCount = n;
-  document.getElementById("rangeAll").classList.toggle("active", n === 0);
-  document.getElementById("range200").classList.toggle("active", n === 200);
-  document.getElementById("range60").classList.toggle("active", n === 60);
-  renderAll();
-}
-
-function toggleLive() {
-  liveOn = !liveOn;
-  const b = document.getElementById("liveBtn");
-  b.classList.toggle("active", liveOn);
-  b.textContent = liveOn ? "Live (2s)" : "Paused";
-}
-
-function selectRun(rid) {
-  selectedRun = rid;
-  fetchState();
-}
-
-async function fetchState() {
+async function poll() {
   try {
-    const q = selectedRun ? `?run=${encodeURIComponent(selectedRun)}` : "";
-    const res = await fetch(`/api/state${q}`, { cache: "no-store" });
-    if (!res.ok) return;
-    STATE = await res.json();
-    selectedRun = STATE.selected;
+    const q = SELECTED_RUN ? `?run=${encodeURIComponent(SELECTED_RUN)}` : "";
+    const resp = await fetch("/api/state" + q);
+    if (!resp.ok) return;
+    STATE = await resp.json();
+    SELECTED_RUN = STATE.selected;
     renderAll();
   } catch (e) {}
 }
 
-function renderRunTabs() {
-  const wrap = document.getElementById("runTabs");
-  wrap.innerHTML = "";
-  for (const r of (STATE.runs || [])) {
-    const btn = document.createElement("button");
-    btn.className = r.id === STATE.selected ? "active" : "";
-    btn.innerHTML = (r.is_live ? `<span class="live-badge"></span>` : "") + r.short;
-    btn.onclick = () => selectRun(r.id);
-    wrap.appendChild(btn);
-  }
-}
-
-function renderKpis() {
-  const lv = STATE.live || {};
-  const meta = STATE.selected_meta || {};
-  const rec = STATE.records || {};
-  const cmp = STATE.same_step_cmp;
-
-  document.getElementById("pulseDot").className = "pulse-dot" + (meta.is_live ? "" : " idle");
-  document.getElementById("brandSub").textContent = `${meta.short || ""} — ${meta.desc || ""} · 1 Indivisible L.h · B=1 Stream`;
-
-  const totGb = (lv.tot_mb || 0) / 1000.0;
-  const maxGb = (STATE.total_corpus_mb || 60827.36) / 1000.0;
-  document.getElementById("progLeft").textContent = `${totGb.toFixed(3)} / ${maxGb.toFixed(3)} GB (${(lv.pct || 0).toFixed(2)}%)`;
-  document.getElementById("progFill").style.width = `${Math.min(100, lv.pct || 0)}%`;
-  document.getElementById("progRight").textContent = meta.is_live ? `ETA: ${fmtEta(lv.eta_sec)}` : `Status: Archived / Complete`;
-
-  let deltaHtml = "";
-  if (cmp && cmp.cur.core4_bpb != null && cmp.ref.core4_bpb != null) {
-    const d = cmp.cur.core4_bpb - cmp.ref.core4_bpb;
-    const cls = d <= 0 ? "good" : "bad";
-    deltaHtml = `<span class="${cls}">${d <= 0 ? "" : "+"}${d.toFixed(4)} vs ${cmp.ref_short.split(" (")[0]} @ ${(cmp.tot_mb/1000).toFixed(2)}GB</span>`;
-  } else if (rec.core4_bpb) {
-    deltaHtml = `Best: ${rec.core4_bpb.val.toFixed(4)} @ ${(rec.core4_bpb.tot_mb/1000).toFixed(2)}GB`;
-  }
-
-  const bestC4 = rec.core4_bpb ? `${rec.core4_bpb.val.toFixed(4)}` : "—";
-  const bestC4Hint = rec.core4_bpb ? `@ step ${rec.core4_bpb.step.toLocaleString()} (${rec.core4_bpb.utc})` : "—";
-
-  const cards = [
-    { lbl: "Chronicle Clock (UTC)", val: lv.utc || "birth", hint: `Step ${(lv.step || 0).toLocaleString()}` },
-    { lbl: "Silicon Throughput", val: `${(lv.mbs || 0).toFixed(2)} MB/s`, hint: `${(lv.kbs || 0).toFixed(1)} KB/s · ${(lv.gb_hr || 0).toFixed(2)} GB/hr` },
-    { lbl: "Live Core4 Held-Out", val: `${fmtBpb(lv.core4_bpb)} BPB`, hint: deltaHtml || `Eval step ${(lv.eval_step || 0).toLocaleString()}` },
-    { lbl: "Best Core4 Held-Out", val: `${bestC4} BPB`, hint: bestC4Hint },
-    { lbl: "Future-OOD (60-Probe)", val: lv.future_ood_bpb != null ? `${fmtBpb(lv.future_ood_bpb)} BPB` : "All Retired", hint: `${lv.future_active || 0}/60 active · Near5y=${fmtBpb(lv.near_5yr_bpb)}` },
-    { lbl: "Live Stream Train EMA", val: `${fmtBpb(lv.ema_bpb)} BPB`, hint: `Step=${fmtBpb(lv.train_bpb)} · gnorm=${lv.gnorm != null ? lv.gnorm.toFixed(3) : "—"}` },
-  ];
-
-  const grid = document.getElementById("kpiGrid");
-  grid.innerHTML = cards.map(c => `
-    <div class="kpi">
-      <div class="lbl">${c.lbl}</div>
-      <div class="val">${c.val}</div>
-      <div class="hint">${c.hint}</div>
-    </div>
-  `).join("");
-}
-
-function renderTableAndLog() {
-  const rec = STATE.records || {};
-  const cmp = STATE.same_step_cmp;
-  const tbl = document.getElementById("recTable");
-  const metrics = [
-    ["core4_bpb", "Core4 Mean (Primary)"],
-    ["future_ood_bpb", "All-Future OOD (60p)"],
-    ["ood_zig", "OOD Zig Source"],
-    ["ood_sqlite", "OOD SQLite C"],
-    ["val_mm", "Held-Out Metamath"],
-    ["val_classics", "Held-Out Classics"],
-    ["era_rust", "Era-Locked Rust"],
-  ];
-
-  if (cmp) {
-    document.getElementById("cmpSub").textContent = `@ step ${cmp.step.toLocaleString()} (${(cmp.tot_mb/1000).toFixed(3)} GB · ${cmp.utc})`;
-    let rowsHtml = `<thead><tr><th>Metric</th><th>Current</th><th>${cmp.ref_short}</th><th>Same-Byte Δ</th><th>Run Best</th></tr></thead><tbody>`;
-    for (const [k, label] of metrics) {
-      const cv = cmp.cur[k];
-      const rv = cmp.ref[k];
-      const bv = rec[k];
-      let dStr = "—";
-      if (cv != null && rv != null) {
-        const d = cv - rv;
-        const cls = d <= 0 ? "good" : "bad";
-        dStr = `<span class="${cls}">${d <= 0 ? "" : "+"}${d.toFixed(4)}</span>`;
-      }
-      rowsHtml += `<tr>
-        <td>${label}</td>
-        <td><b>${fmtBpb(cv)}</b></td>
-        <td>${fmtBpb(rv)}</td>
-        <td>${dStr}</td>
-        <td>${bv ? `${bv.val.toFixed(4)} <span style="color:var(--muted)">(${(bv.tot_mb/1000).toFixed(1)}G)</span>` : "—"}</td>
-      </tr>`;
-    }
-    rowsHtml += `</tbody>`;
-    tbl.innerHTML = rowsHtml;
-  } else {
-    document.getElementById("cmpSub").textContent = "All-time lows across this run";
-    let rowsHtml = `<thead><tr><th>Metric</th><th>Best BPB</th><th>Step</th><th>Ingested GB</th><th>UTC Era</th></tr></thead><tbody>`;
-    for (const [k, label] of metrics) {
-      const bv = rec[k];
-      rowsHtml += `<tr>
-        <td>${label}</td>
-        <td><b>${bv ? bv.val.toFixed(4) : "—"}</b></td>
-        <td>${bv ? bv.step.toLocaleString() : "—"}</td>
-        <td>${bv ? (bv.tot_mb / 1000).toFixed(3) + " GB" : "—"}</td>
-        <td>${bv ? bv.utc : "—"}</td>
-      </tr>`;
-    }
-    rowsHtml += `</tbody>`;
-    tbl.innerHTML = rowsHtml;
-  }
-
-  const lb = document.getElementById("logBox");
-  const atBottom = (lb.scrollHeight - lb.scrollTop - lb.clientHeight) < 40;
-  lb.textContent = (STATE.log_tail || []).join("\n");
-  if (atBottom) lb.scrollTop = lb.scrollHeight;
-  document.getElementById("logSub").textContent = `${STATE.selected}/service_stdout.log`;
-}
-
-const CHART_HIT = {};
-
-function drawChart(canvasId, ttId, legId, seriesList, yMaxCap) {
-  const cv = document.getElementById(canvasId);
-  const leg = document.getElementById(legId);
-  const dpr = window.devicePixelRatio || 1;
-  const rect = cv.parentElement.getBoundingClientRect();
-  cv.width = Math.max(300, Math.floor(rect.width * dpr));
-  cv.height = Math.max(180, Math.floor(rect.height * dpr));
-  const ctx = cv.getContext("2d");
-  ctx.scale(dpr, dpr);
-  const W = rect.width, H = rect.height;
-  ctx.clearRect(0, 0, W, H);
-
-  leg.innerHTML = "";
-  seriesList.forEach(s => {
-    const key = `${canvasId}:${s.id}`;
-    const pill = document.createElement("div");
-    pill.className = "leg-pill" + (hiddenSeries[key] ? " off" : "");
-    const lastPt = [...s.pts].reverse().find(p => p.y != null && isFinite(p.y));
-    const lastTxt = lastPt ? ` ${lastPt.y.toFixed(3)}` : "";
-    pill.innerHTML = `<span class="swatch" style="background:${s.color}"></span><span>${s.label}${lastTxt}</span>`;
-    pill.onclick = () => { hiddenSeries[key] = !hiddenSeries[key]; renderAll(); };
-    leg.appendChild(pill);
-  });
-
-  const active = seriesList.filter(s => !hiddenSeries[`${canvasId}:${s.id}`]);
-  let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
-  for (const s of active) {
-    for (const p of s.pts) {
-      if (p.y == null || !isFinite(p.y)) continue;
-      if (skipBirth && yMaxCap && p.y > yMaxCap) continue;
-      if (p.x < xMin) xMin = p.x;
-      if (p.x > xMax) xMax = p.x;
-      if (p.y < yMin) yMin = p.y;
-      if (p.y > yMax) yMax = p.y;
-    }
-  }
-  if (!isFinite(xMin) || !isFinite(yMin)) {
-    ctx.fillStyle = "#8a9bb8";
-    ctx.font = "12px sans-serif";
-    ctx.fillText("Waiting for trajectory points...", 24, H / 2);
-    return;
-  }
-  if (xMax <= xMin) xMax = xMin + 1;
-  const yPad = Math.max(0.05, (yMax - yMin) * 0.08);
-  yMin = Math.max(0, yMin - yPad);
-  yMax = yMax + yPad;
-
-  const padL = 46, padR = 14, padT = 10, padB = 24;
-  const pw = W - padL - padR, ph = H - padT - padB;
-  const xToPx = x => padL + ((x - xMin) / (xMax - xMin)) * pw;
-  const yToPy = y => padT + (1 - (y - yMin) / (yMax - yMin)) * ph;
-
-  ctx.strokeStyle = "rgba(255,255,255,0.06)";
-  ctx.lineWidth = 1;
-  ctx.fillStyle = "#8a9bb8";
-  ctx.font = "10.5px ui-monospace, monospace";
-  for (let i = 0; i <= 4; i++) {
-    const yv = yMin + (yMax - yMin) * (i / 4);
-    const py = yToPy(yv);
-    ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(W - padR, py); ctx.stroke();
-    ctx.fillText(yv.toFixed(2), 4, py + 3);
-  }
-  for (let i = 0; i <= 5; i++) {
-    const xv = xMin + (xMax - xMin) * (i / 5);
-    const px = xToPx(xv);
-    ctx.beginPath(); ctx.moveTo(px, padT); ctx.lineTo(px, H - padB); ctx.stroke();
-    const lbl = xMode === "gb" ? `${xv.toFixed(1)}G` : `${Math.round(xv / 1000)}k`;
-    ctx.fillText(lbl, px - 14, H - 7);
-  }
-
-  for (const s of active) {
-    const drawPts = (pts, alpha, width, dashed) => {
-      ctx.save();
-      ctx.strokeStyle = s.color;
-      ctx.globalAlpha = alpha;
-      ctx.lineWidth = width;
-      if (dashed) ctx.setLineDash([5, 4]);
-      ctx.beginPath();
-      let pen = false;
-      for (const p of pts) {
-        if (p.y == null || !isFinite(p.y) || (skipBirth && yMaxCap && p.y > yMaxCap)) {
-          pen = false;
-          continue;
-        }
-        const px = xToPx(p.x), py = yToPy(p.y);
-        if (!pen) { ctx.moveTo(px, py); pen = true; }
-        else ctx.lineTo(px, py);
-      }
-      ctx.stroke();
-      ctx.restore();
-    };
-    if (s.noSmooth || smoothMode === "raw" || s.pts.length < 5) {
-      drawPts(s.pts, 1.0, s.width || 1.8, s.dashed);
-    } else if (smoothMode === "med") {
-      drawPts(rollingMedianPts(s.pts, 15), 1.0, s.width || 2.0, s.dashed);
-    } else {
-      drawPts(s.pts, 0.24, 1.0, false);
-      drawPts(rollingMedianPts(s.pts, 15), 1.0, s.width || 2.1, s.dashed);
-    }
-  }
-
-  CHART_HIT[canvasId] = { active, xMin, xMax, yMin, yMax, padL, padR, padT, padB, W, H, ttId, yMaxCap };
-}
-
-function bindHover(canvasId) {
-  const cv = document.getElementById(canvasId);
-  cv.addEventListener("mousemove", e => {
-    const h = CHART_HIT[canvasId];
-    if (!h) return;
-    const tt = document.getElementById(h.ttId);
-    const rect = cv.getBoundingClientRect();
-    const mx = e.clientX - rect.left;
-    const pw = h.W - h.padL - h.padR;
-    if (mx < h.padL || mx > h.W - h.padR) { tt.style.display = "none"; return; }
-    const targetX = h.xMin + ((mx - h.padL) / pw) * (h.xMax - h.xMin);
-
-    let refPt = null;
-    const lines = [];
-    for (const s of h.active) {
-      let best = null, bestD = Infinity;
-      for (const p of s.pts) {
-        if (p.y == null || !isFinite(p.y)) continue;
-        if (skipBirth && h.yMaxCap && p.y > h.yMaxCap) continue;
-        const d = Math.abs(p.x - targetX);
-        if (d < bestD) { bestD = d; best = p; }
-      }
-      if (best) {
-        if (!refPt) refPt = best;
-        lines.push(`<span style="color:${s.color}">●</span> ${s.label}: <b>${best.y.toFixed(4)}</b>`);
-      }
-    }
-    if (!refPt) { tt.style.display = "none"; return; }
-    const hdr = `Step ${(refPt.step || 0).toLocaleString()} · ${((refPt.mb || 0)/1000).toFixed(3)} GB · ${refPt.utc || ""}`;
-    tt.innerHTML = `<div style="color:#8a9bb8;margin-bottom:4px">${hdr}</div>` + lines.join("<br/>");
-    tt.style.display = "block";
-    const tx = Math.min(h.W - tt.offsetWidth - 10, Math.max(8, mx + 14));
-    tt.style.left = `${tx}px`;
-    tt.style.top = `16px`;
-  });
-  cv.addEventListener("mouseleave", () => {
-    const h = CHART_HIT[canvasId];
-    if (h) document.getElementById(h.ttId).style.display = "none";
-  });
-}
-
-function sliceTail(arr) {
-  if (!tailCount || arr.length <= tailCount) return arr;
-  return arr.slice(arr.length - tailCount);
-}
-
-function xVal(r) {
-  return xMode === "gb" ? (r.tot_mb || 0) / 1000.0 : (r.step || 0);
-}
-
-function renderCharts() {
-  const evals = sliceTail(STATE.evals || []);
-  const maxXSelected = evals.length ? xVal(evals[evals.length - 1]) : Infinity;
-
-  // Chart 1: Multi-Run Scale & Depth Overlay
-  const ovSeries = [];
-  const ov = STATE.overlays || {};
-  for (const r of (STATE.runs || [])) {
-    const o = ov[r.id];
-    if (!o) continue;
-    let pts = o.points.map(p => ({ x: xVal(p), y: p.core4_bpb, step: p.step, mb: p.tot_mb, utc: p.utc }));
-    if (tailCount > 0 && r.id !== STATE.selected) {
-      pts = pts.filter(p => p.x <= maxXSelected * 1.15);
-    }
-    ovSeries.push({
-      id: r.id + "_c4",
-      label: `${o.short} Core4`,
-      color: o.color,
-      dashed: r.id !== STATE.selected,
-      width: r.id === STATE.selected ? 2.4 : 1.6,
-      pts,
-    });
-  }
-  drawChart("cv1", "tt1", "leg1", ovSeries, 5.6);
-
-  // Chart 2: 5-Pillar Trajectory
-  const p2Defs = [
-    ["core4_bpb", "Core4 Mean", "#f5b942", 2.5],
-    ["ood_zig", "OOD Zig", "#34d399", 1.5],
-    ["ood_sqlite", "OOD SQLite", "#38bdf8", 1.5],
-    ["val_mm", "Metamath", "#a78bfa", 1.5],
-    ["val_classics", "Classics", "#fb923c", 1.5],
-    ["era_rust", "Era Rust", "#fb7185", 1.5],
-  ];
-  const s2 = p2Defs.map(([k, lbl, col, w]) => ({
-    id: k, label: lbl, color: col, width: w,
-    pts: evals.map(r => ({ x: xVal(r), y: r[k], step: r.step, mb: r.tot_mb, utc: r.utc })),
-  }));
-  drawChart("cv2", "tt2", "leg2", s2, 5.6);
-
-  // Chart 3: Receding-Horizon Future-OOD & Decades
-  const p3Defs = [
-    ["future_ood_bpb", "All-Future", "#f5b942", 2.4],
-    ["near_5yr_bpb", "Near 5yr", "#34d399", 1.9],
-    ["dec_70s", "70s", "#94a3b8", 1.3],
-    ["dec_80s", "80s", "#38bdf8", 1.3],
-    ["dec_90s", "90s", "#a78bfa", 1.3],
-    ["dec_00s", "00s", "#fb923c", 1.3],
-    ["dec_10s", "10s", "#fb7185", 1.3],
-    ["dec_20s", "20s", "#a3e635", 1.5],
-  ];
-  const s3 = p3Defs.map(([k, lbl, col, w]) => ({
-    id: k, label: lbl, color: col, width: w,
-    pts: evals.map(r => ({ x: xVal(r), y: r[k], step: r.step, mb: r.tot_mb, utc: r.utc })),
-  }));
-  drawChart("cv3", "tt3", "leg3", s3, 6.2);
-
-  // Chart 4: Live Training BPB & EMA
-  const trSrc = tailCount > 0 ? (STATE.train_recent || []) : (STATE.train_curve || []);
-  const s4 = [
-    {
-      id: "ema_bpb", label: "Train EMA BPB", color: "#34d399", width: 2.2,
-      pts: trSrc.map(r => ({ x: xVal(r), y: r.ema_bpb, step: r.step, mb: r.tot_mb, utc: r.utc })),
-    },
-    {
-      id: "train_bpb", label: "Step Train BPB", color: "rgba(56, 189, 248, 0.50)", width: 1.1,
-      pts: trSrc.map(r => ({ x: xVal(r), y: r.train_bpb, step: r.step, mb: r.tot_mb, utc: r.utc })),
-    },
-  ];
-  drawChart("cv4", "tt4", "leg4", s4, 5.6);
-}
-
-function renderAll() {
-  if (!STATE || !STATE.runs || !STATE.runs.length) return;
-  renderRunTabs();
-  renderKpis();
-  renderTableAndLog();
-  renderCharts();
-}
-
-["cv1", "cv2", "cv3", "cv4"].forEach(bindHover);
+document.getElementById("runSelect").onchange = (e) => {
+  SELECTED_RUN = e.target.value;
+  VISIBLE_OVERLAYS.add(SELECTED_RUN);
+  poll();
+};
+document.getElementById("scaleSeg").querySelectorAll("button").forEach(b => {
+  b.onclick = () => {
+    document.getElementById("scaleSeg").querySelectorAll("button").forEach(x => x.classList.remove("active"));
+    b.classList.add("active");
+    X_SCALE = b.dataset.scale;
+    renderAll();
+  };
+});
+document.getElementById("emaSlider").oninput = (e) => {
+  EMA_ALPHA = parseFloat(e.target.value);
+  document.getElementById("emaVal").textContent = EMA_ALPHA.toFixed(2);
+  renderAll();
+};
+document.querySelectorAll(".tab-btn").forEach(b => {
+  b.onclick = () => {
+    document.querySelectorAll(".tab-btn").forEach(x => x.classList.remove("active"));
+    document.querySelectorAll(".tab-pane").forEach(x => x.classList.remove("active"));
+    b.classList.add("active");
+    document.getElementById("pane-" + b.dataset.tab).classList.add("active");
+  };
+});
 window.addEventListener("resize", () => renderAll());
-fetchState();
-setInterval(() => { if (liveOn) fetchState(); }, 2000);
+poll();
+setInterval(poll, 3000);
 </script>
 </body>
 </html>
 """
 
 
-class ObservatoryHandler(BaseHTTPRequestHandler):
+class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
+
+    def _send(self, code: int, body: bytes, ctype: str):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
-            body = INDEX_HTML.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
-        elif parsed.path == "/api/state":
+            self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if parsed.path == "/api/state":
             qs = parse_qs(parsed.query)
-            rk = (qs.get("run") or [None])[0]
-            payload = json.dumps(build_api_state(rk)).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(payload)
-        else:
-            self.send_response(404)
-            self.end_headers()
+            run_id = qs.get("run", [None])[0]
+            payload = json.dumps(build_api_state(run_id)).encode("utf-8")
+            self._send(200, payload, "application/json; charset=utf-8")
+            return
+        self._send(404, b"Not Found", "text/plain")
 
 
-def main() -> None:
-    host = os.environ.get("RT_WEB_HOST", "0.0.0.0")
-    port = int(os.environ.get("RT_WEB_PORT", "8788"))
-    srv = ThreadingHTTPServer((host, port), ObservatoryHandler)
-    print(f"[Resolvent Observatory] Listening on http://{host}:{port}", flush=True)
+def main():
+    port = int(os.environ.get("PORT", "8788"))
+    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    print(f"[Observatory] Serving on http://0.0.0.0:{port}", flush=True)
     srv.serve_forever()
 
 
