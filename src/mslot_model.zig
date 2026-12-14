@@ -149,12 +149,12 @@ pub fn q2dKoggeStoneScan(
     const st_q: usize = 256 * @as(usize, qd);
     const q_bytes: usize = st_q * @sizeOf(f32);
 
-    // Expand level 0: `A_tree[0..NC]` = `I + L(M_c)` (fwd) or `I + L(M_c)^T` (bwd)
-    {
+    // Expand level 0 ONLY in forward; backward reuses forward's exact A_tree via CUBLAS_OP_T!
+    if (is_bwd == 0) {
         var pm = d_Mm;
         var pa = d_A_tree;
         var pnc = NC;
-        var pbwd = is_bwd;
+        var pbwd: u32 = 0;
         var args = [_]*anyopaque{ @ptrCast(&pm), @ptrCast(&pa), @ptrCast(&pnc), @ptrCast(&pbwd) };
         cu.checkCu(cu.cuLaunchKernel(fn_expand, NC * 16, 1, 1, 256, 1, 1, 0, stream, &args, null), "q2d_expand_A256");
     }
@@ -215,10 +215,10 @@ pub fn q2dKoggeStoneScan(
                 cnt_all,
             );
         } else {
-            // Q[step*i] += A[l][2i] @ Q[step*i + s]
+            // Q[step*i] += A_fwd[l][2i]^T @ Q[step*i + s] (0 A@A GEMMs in backward!)
             cu.gemmStridedBatchedRowMajorTF32(
                 blas,
-                cu.CUBLAS_OP_N,
+                cu.CUBLAS_OP_T,
                 cu.CUBLAS_OP_N,
                 256,
                 qd,
@@ -233,26 +233,6 @@ pub fn q2dKoggeStoneScan(
                 st_q_step,
                 cnt_all,
             );
-            if (l + 1 < K) {
-                // A[l+1][i] = A[l][2i] @ A[l][2i+1]
-                cu.gemmStridedBatchedRowMajorTF32(
-                    blas,
-                    cu.CUBLAS_OP_N,
-                    cu.CUBLAS_OP_N,
-                    256,
-                    256,
-                    256,
-                    1.0,
-                    a_cur,
-                    2 * st_a,
-                    a_cur + a_bytes,
-                    2 * st_a,
-                    0.0,
-                    a_nxt,
-                    st_a,
-                    cnt_all,
-                );
-            }
         }
     }
 
@@ -323,10 +303,10 @@ pub fn q2dKoggeStoneScan(
                     cnt_all,
                 );
             } else {
-                // dH_hist[step*i + s - 1] += A[l][2i+1] @ dH_hist[step*i + step - 1]
+                // dH_hist[step*i + s - 1] += A_fwd[l][2i+1]^T @ dH_hist[step*i + step - 1]
                 cu.gemmStridedBatchedRowMajorTF32(
                     blas,
-                    cu.CUBLAS_OP_N,
+                    cu.CUBLAS_OP_T,
                     cu.CUBLAS_OP_N,
                     256,
                     qd,
@@ -462,6 +442,11 @@ pub const MslotModel = struct {
     d_partial_sq: cu.CUdeviceptr,
     d_scale_norm: cu.CUdeviceptr,
     opt_step: u64 = 0,
+    graph_exec: cu.CUgraphExec = null,
+    graph_c: u32 = 0,
+    graph_lr: f32 = -1.0,
+    graph_wd: f32 = -1.0,
+    graph_clip: f32 = -1.0,
 
     pub fn init(eng: *mg.GpuEngineV6, gpa: std.mem.Allocator, D: u32, L: u32, M: u32, seed: u64) !MslotModel {
         return initWithOptAndPk(eng, gpa, D, L, M, seed, .adamw, null);
@@ -609,19 +594,8 @@ pub const MslotModel = struct {
         d_loss_out: cu.CUdeviceptr,
     ) void {
         std.debug.assert((C % C_CHUNK) == 0);
-        const D = self.layout.D;
-        const L = self.layout.L;
-        const M = self.layout.M;
-        const P = self.layout.P;
         const T: u32 = B * C;
-        const n_ch: u32 = C / C_CHUNK;
-        const NC: u32 = B * n_ch;
         const t_usz: usize = T;
-        const d_usz: usize = D;
-        const m_usz: usize = M;
-        const p_usz: usize = P;
-        const l_usz: usize = L;
-        const nc_usz: usize = NC;
 
         const mark = eng.work_arena.mark();
         defer eng.work_arena.resetTo(mark);
@@ -639,6 +613,35 @@ pub const MslotModel = struct {
             cu.checkCu(cu.cuMemcpyHtoDAsync_v2(d_seq, seq.ptr, t_usz * @sizeOf(i16), eng.stream), "up seq");
             cu.checkCu(cu.cuMemcpyHtoDAsync_v2(d_tgt, tgt.ptr, t_usz * @sizeOf(i32), eng.stream), "up tgt");
         }
+        self.enqueueForwardBackwardDevice(eng, d_seq, d_tgt, d_batch_state, B, C, do_backward, d_loss_out);
+    }
+
+    pub fn enqueueForwardBackwardDevice(
+        self: *const MslotModel,
+        eng: *mg.GpuEngineV6,
+        d_seq: cu.CUdeviceptr,
+        d_tgt: cu.CUdeviceptr,
+        d_batch_state: cu.CUdeviceptr,
+        B: u32,
+        C: u32,
+        do_backward: bool,
+        d_loss_out: cu.CUdeviceptr,
+    ) void {
+        const D = self.layout.D;
+        const L = self.layout.L;
+        const M = self.layout.M;
+        const P = self.layout.P;
+        const T: u32 = B * C;
+        const n_ch: u32 = C / C_CHUNK;
+        const NC: u32 = B * n_ch;
+        const t_usz: usize = T;
+        const d_usz: usize = D;
+        const m_usz: usize = M;
+        const p_usz: usize = P;
+        const l_usz: usize = L;
+        const nc_usz: usize = NC;
+        const mark = eng.work_arena.mark();
+        defer eng.work_arena.resetTo(mark);
 
         const td_f32 = t_usz * d_usz * @sizeOf(f32);
         const td_bf16 = t_usz * d_usz * @sizeOf(u16);
@@ -722,7 +725,9 @@ pub const MslotModel = struct {
         const d_q2d_bt = if (has_q2d) eng.work_arena.alloc(l_usz * t_usz * 4 * @sizeOf(f32)) else 0;
         const d_q2d_TinvL = if (use_q2d_chunk) eng.work_arena.alloc(l_usz * @as(usize, NC) * 16384 * @sizeOf(f32)) else 0;
         const d_q2d_Mm = if (use_q2d_chunk) eng.work_arena.alloc(l_usz * @as(usize, NC) * m_usz * 4 * m_usz * @sizeOf(f32)) else 0;
-        const d_q2d_A0 = if (use_q2d_chunk) eng.work_arena.alloc(2 * @as(usize, NC) * 65536 * @sizeOf(f32)) else 0;
+        const q2d_a0_stride: usize = 2 * @as(usize, NC) * 65536 * @sizeOf(f32);
+        const n_a0_layers: usize = if (do_backward) @max(@as(usize, 1), l_usz / 2) else 1;
+        const d_q2d_A0 = if (use_q2d_chunk) eng.work_arena.alloc(n_a0_layers * q2d_a0_stride) else 0;
         const d_q2d_A1: cu.CUdeviceptr = 0;
         const d_q2d_Q1: cu.CUdeviceptr = 0;
         const d_q2d_Asc = if (use_q2d_chunk) eng.work_arena.alloc(t_usz * 4 * m_usz * @sizeOf(f32)) else 0;
@@ -1055,7 +1060,8 @@ pub const MslotModel = struct {
                         var args = [_]*anyopaque{ @ptrCast(&ps), @ptrCast(&pdf), @ptrCast(&pdb), @ptrCast(&pT), @ptrCast(&pD), @ptrCast(&pti) };
                         cu.checkCu(cu.cuLaunchKernel(self.mk.q2d_planar_interleave, (bm_u32 * qd + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "q2d_st_to_p");
                     }
-                    q2dKoggeStoneScan(eng.blas, eng.stream, self.mk.q2d_expand_M_to_A256, d_Mm_l, d_Q_mats, d_q2d_Q1, d_q2d_A0, d_q2d_A1, d_q2d_st_p, d_Hh_l, B, n_ch, D, 0);
+                    const d_A0_l = d_q2d_A0 + (if (do_backward) (l >> 1) else 0) * q2d_a0_stride;
+                    q2dKoggeStoneScan(eng.blas, eng.stream, self.mk.q2d_expand_M_to_A256, d_Mm_l, d_Q_mats, d_q2d_Q1, d_A0_l, d_q2d_A1, d_q2d_st_p, d_Hh_l, B, n_ch, D, 0);
                     {
                         const bm_u32: u32 = B * M;
                         var ps = d_q2d_st_p;
@@ -1714,7 +1720,8 @@ pub const MslotModel = struct {
                     // 3. dR = Q^T @ dY_q - A^T @ dU_base -> reverse Blelloch Tensor-Core scan
                     cu.gemmStridedBatchedRowMajorTF32(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, M, D, 32, 1.0, d_Q_l, st_32m, d_U_sc, st_32d, 0.0, d_Q_mats, st_md, NC);
                     cu.gemmStridedBatchedRowMajorTF32(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, M, D, 32, -1.0, d_A_l, st_32m, d_dU, st_32d, 1.0, d_Q_mats, st_md, NC);
-                    q2dKoggeStoneScan(eng.blas, eng.stream, self.mk.q2d_expand_M_to_A256, d_Mm_l, d_Q_mats, d_q2d_Q1, d_q2d_A0, d_q2d_A1, 0, d_dH_hist, B, n_ch, D, 1);
+                    const d_A0_l = d_q2d_A0 + (l_rev >> 1) * q2d_a0_stride;
+                    q2dKoggeStoneScan(eng.blas, eng.stream, self.mk.q2d_expand_M_to_A256, d_Mm_l, d_Q_mats, d_q2d_Q1, d_A0_l, d_q2d_A1, 0, d_dH_hist, B, n_ch, D, 1);
                     // 4. dW += A @ dH_hist, dB = Tinv_L^T @ dW, dU = conj(beta) * dB
                     cu.gemmStridedBatchedRowMajorTF32(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 32, D, M, 1.0, d_A_l, st_32m, d_dH_hist, st_md, 1.0, d_dW, st_32d, NC);
                     cu.gemmStridedBatchedRowMajorTF32(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, 128, qd, 128, 1.0, d_TiL_l, st_128_128, d_dW, st_32d, 0.0, d_dB, st_32d, NC);
@@ -1746,26 +1753,16 @@ pub const MslotModel = struct {
                     cu.gemmStridedBatchedRowMajorTF32(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, 32, M, D, -1.0, d_dU, st_32d, d_Hh_l, st_md, 1.0, d_dA, st_32m, NC);
                     cu.gemmStridedBatchedRowMajorTF32(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, 32, M, 32, 1.0, d_dQA, st_3232, d_Q_l, st_32m, 1.0, d_dA, st_32m, NC);
                     cu.gemmStridedBatchedRowMajorTF32(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 32, M, 32, 1.0, d_dT_sc, st_3232, d_A_l, st_32m, 1.0, d_dA, st_32m, NC);
-                    // diff = U - saved_AH0 - AA_strict @ W (into d_AH0)
+                    // Fused diff = U - saved_AH0 - AA_strict @ W inside q2d_chunk_prep_bwd!
                     cu.gemmStridedBatchedRowMajorTF32(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 32, D, 32, 1.0, d_AA_l, st_3232, d_W_l, st_32d, 0.0, d_AH0, st_32d, NC);
-                    {
-                        var pa = d_U_l;
-                        var pb = d_ks_l;
-                        var pc = d_AH0;
-                        var pbt = d_bt_l;
-                        var po = d_AH0;
-                        var pT = T;
-                        var pD = D;
-                        var pmode: u32 = 2;
-                        var args = [_]*anyopaque{ @ptrCast(&pa), @ptrCast(&pb), @ptrCast(&pc), @ptrCast(&pbt), @ptrCast(&po), @ptrCast(&pT), @ptrCast(&pD), @ptrCast(&pmode) };
-                        cu.checkCu(cu.cuLaunchKernel(self.mk.q2d_elem_op, (T * qd + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "q2d_diff");
-                    }
                     {
                         var pdU = d_dU;
                         var pdA = d_dA;
                         var pdQ = d_dQ;
                         var pdB = d_dB;
-                        var pdf = d_AH0;
+                        var pU = d_U_l;
+                        var pah0 = d_ks_l;
+                        var paaw = d_AH0;
                         var pA = d_A_l;
                         var pQ = d_Q_l;
                         var pars = d_ars_l;
@@ -1777,7 +1774,7 @@ pub const MslotModel = struct {
                         var pD = D;
                         var pM = M;
                         var pPs = P;
-                        var args = [_]*anyopaque{ @ptrCast(&pdU), @ptrCast(&pdA), @ptrCast(&pdQ), @ptrCast(&pdB), @ptrCast(&pdf), @ptrCast(&pA), @ptrCast(&pQ), @ptrCast(&pars), @ptrCast(&pqrs), @ptrCast(&pgw), @ptrCast(&pdP), @ptrCast(&pdgw), @ptrCast(&pT), @ptrCast(&pD), @ptrCast(&pM), @ptrCast(&pPs) };
+                        var args = [_]*anyopaque{ @ptrCast(&pdU), @ptrCast(&pdA), @ptrCast(&pdQ), @ptrCast(&pdB), @ptrCast(&pU), @ptrCast(&pah0), @ptrCast(&paaw), @ptrCast(&pA), @ptrCast(&pQ), @ptrCast(&pars), @ptrCast(&pqrs), @ptrCast(&pgw), @ptrCast(&pdP), @ptrCast(&pdgw), @ptrCast(&pT), @ptrCast(&pD), @ptrCast(&pM), @ptrCast(&pPs) };
                         cu.checkCu(cu.cuLaunchKernel(self.mk.q2d_chunk_prep_bwd, (T + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "q2d_chunk_prep_bwd");
                     }
                 } else {
@@ -2179,56 +2176,114 @@ pub const MslotModel = struct {
         defer eng.work_arena.resetTo(mark);
 
         const d_loss = eng.work_arena.alloc(seq.len * @sizeOf(f32));
-        cu.checkCu(cu.cuMemsetD32Async(self.d_grad_f32, 0, self.layout.n_total, eng.stream), "z g");
-        self.enqueueForwardBackward(eng, seq, tgt, self.d_live_state_f32, 1, c_u32, true, d_loss);
+        const d_seq = eng.work_arena.alloc(seq.len * @sizeOf(i16));
+        const d_tgt = eng.work_arena.alloc(seq.len * @sizeOf(i32));
+        if (seq.len <= mg.DMA_MAX_TOKS) {
+            const dma = eng.acquireDmaSlot(seq.len);
+            @memcpy(dma.seq, seq);
+            @memcpy(dma.tgt, tgt);
+            cu.checkCu(cu.cuMemcpyHtoDAsync_v2(d_seq, dma.seq.ptr, seq.len * @sizeOf(i16), eng.stream), "dma seq");
+            cu.checkCu(cu.cuMemcpyHtoDAsync_v2(d_tgt, dma.tgt.ptr, seq.len * @sizeOf(i32), eng.stream), "dma tgt");
+            eng.recordDmaSlot(dma.slot);
+        } else {
+            cu.checkCu(cu.cuMemcpyHtoDAsync_v2(d_seq, seq.ptr, seq.len * @sizeOf(i16), eng.stream), "up seq");
+            cu.checkCu(cu.cuMemcpyHtoDAsync_v2(d_tgt, tgt.ptr, seq.len * @sizeOf(i32), eng.stream), "up tgt");
+        }
 
         self.opt_step += 1;
-        const inv_toks: f32 = 1.0 / @as(f32, @floatFromInt(seq.len));
-        const n_tot: u32 = @intCast(self.layout.n_total);
-        const n_dec: u32 = @intCast(self.layout.n_decay);
-        const n_blk: u32 = @min(@as(u32, 256), (n_tot + 255) / 256);
-        {
-            var pg = self.d_grad_f32;
-            var psq = self.d_partial_sq;
-            var pnt = n_tot;
-            var pinv = inv_toks;
-            var args = [_]*anyopaque{ @ptrCast(&pg), @ptrCast(&psq), @ptrCast(&pnt), @ptrCast(&pinv) };
-            cu.checkCu(cu.cuLaunchKernel(eng.k.grad_norm_partial_sq, n_blk, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "gnorm");
-        }
-        {
-            var psq = self.d_partial_sq;
-            var pls = d_loss;
-            var psn = self.d_scale_norm;
-            var pnb = n_blk;
-            var plt = c_u32;
-            var pinv = inv_toks;
-            var pmgn = max_grad_norm;
-            var args = [_]*anyopaque{ @ptrCast(&psq), @ptrCast(&pls), @ptrCast(&psn), @ptrCast(&pnb), @ptrCast(&plt), @ptrCast(&pinv), @ptrCast(&pmgn) };
-            cu.checkCu(cu.cuLaunchKernel(eng.k.finalize_grad_clip, 1, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "gclip");
-        }
-        if (self.opt_kind == .resolvent_adam) {
-            self.enqueueResolventAdamUpdate(eng, lr, beta1, beta2, eps, wd);
+        const can_graph = (self.opt_kind == .resolvent_adam) and (self.opt_step >= 2) and (c_u32 >= C_CHUNK) and ((c_u32 % C_CHUNK) == 0);
+        if (can_graph) {
+            if (self.graph_exec == null or self.graph_c != c_u32 or self.graph_lr != lr or self.graph_wd != wd or self.graph_clip != max_grad_norm) {
+                if (self.graph_exec != null) {
+                    _ = cu.cuGraphExecDestroy(self.graph_exec);
+                    self.graph_exec = null;
+                }
+                cu.checkCu(cu.cuStreamBeginCapture_v2(eng.stream, cu.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL), "graph_cap_beg");
+                cu.checkCu(cu.cuMemsetD32Async(self.d_grad_f32, 0, self.layout.n_total, eng.stream), "z g");
+                self.enqueueForwardBackwardDevice(eng, d_seq, d_tgt, self.d_live_state_f32, 1, c_u32, true, d_loss);
+                const inv_toks: f32 = 1.0 / @as(f32, @floatFromInt(seq.len));
+                const n_tot: u32 = @intCast(self.layout.n_total);
+                const n_blk: u32 = @min(@as(u32, 256), (n_tot + 255) / 256);
+                {
+                    var pg = self.d_grad_f32;
+                    var psq = self.d_partial_sq;
+                    var pnt = n_tot;
+                    var pinv = inv_toks;
+                    var args = [_]*anyopaque{ @ptrCast(&pg), @ptrCast(&psq), @ptrCast(&pnt), @ptrCast(&pinv) };
+                    cu.checkCu(cu.cuLaunchKernel(eng.k.grad_norm_partial_sq, n_blk, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "gnorm");
+                }
+                {
+                    var psq = self.d_partial_sq;
+                    var pls = d_loss;
+                    var psn = self.d_scale_norm;
+                    var pnb = n_blk;
+                    var plt = c_u32;
+                    var pinv = inv_toks;
+                    var pmgn = max_grad_norm;
+                    var args = [_]*anyopaque{ @ptrCast(&psq), @ptrCast(&pls), @ptrCast(&psn), @ptrCast(&pnb), @ptrCast(&plt), @ptrCast(&pinv), @ptrCast(&pmgn) };
+                    cu.checkCu(cu.cuLaunchKernel(eng.k.finalize_grad_clip, 1, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "gclip");
+                }
+                self.enqueueResolventAdamUpdate(eng, lr, beta1, beta2, eps, wd);
+                var g: cu.CUgraph = null;
+                cu.checkCu(cu.cuStreamEndCapture(eng.stream, &g), "graph_cap_end");
+                cu.checkCu(cu.cuGraphInstantiateWithFlags(&self.graph_exec, g, 0), "graph_inst");
+                _ = cu.cuGraphDestroy(g);
+                self.graph_c = c_u32;
+                self.graph_lr = lr;
+                self.graph_wd = wd;
+                self.graph_clip = max_grad_norm;
+            }
+            cu.checkCu(cu.cuGraphLaunch(self.graph_exec, eng.stream), "graph_launch");
         } else {
-            const sf: f64 = @floatFromInt(self.opt_step);
-            const ibc1: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, beta1), sf)));
-            const ibc2: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, beta2), sf)));
-            var pwf = self.d_W_f32;
-            var pwb = self.d_W_bf16;
-            var pg = self.d_grad_f32;
-            var pm = self.d_m_f32;
-            var pv = self.d_v_f32;
-            var psn = self.d_scale_norm;
-            var pnd = n_dec;
-            var pnt = n_tot;
-            var plr = lr;
-            var pb1 = beta1;
-            var pb2 = beta2;
-            var pib1 = ibc1;
-            var pib2 = ibc2;
-            var peps = eps;
-            var pwd = wd;
-            var args = [_]*anyopaque{ @ptrCast(&pwf), @ptrCast(&pwb), @ptrCast(&pg), @ptrCast(&pm), @ptrCast(&pv), @ptrCast(&psn), @ptrCast(&pnd), @ptrCast(&pnt), @ptrCast(&plr), @ptrCast(&pb1), @ptrCast(&pb2), @ptrCast(&pib1), @ptrCast(&pib2), @ptrCast(&peps), @ptrCast(&pwd) };
-            cu.checkCu(cu.cuLaunchKernel(eng.k.adamw_step_unified, (n_tot + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "adamw");
+            cu.checkCu(cu.cuMemsetD32Async(self.d_grad_f32, 0, self.layout.n_total, eng.stream), "z g");
+            self.enqueueForwardBackwardDevice(eng, d_seq, d_tgt, self.d_live_state_f32, 1, c_u32, true, d_loss);
+            const inv_toks: f32 = 1.0 / @as(f32, @floatFromInt(seq.len));
+            const n_tot: u32 = @intCast(self.layout.n_total);
+            const n_dec: u32 = @intCast(self.layout.n_decay);
+            const n_blk: u32 = @min(@as(u32, 256), (n_tot + 255) / 256);
+            {
+                var pg = self.d_grad_f32;
+                var psq = self.d_partial_sq;
+                var pnt = n_tot;
+                var pinv = inv_toks;
+                var args = [_]*anyopaque{ @ptrCast(&pg), @ptrCast(&psq), @ptrCast(&pnt), @ptrCast(&pinv) };
+                cu.checkCu(cu.cuLaunchKernel(eng.k.grad_norm_partial_sq, n_blk, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "gnorm");
+            }
+            {
+                var psq = self.d_partial_sq;
+                var pls = d_loss;
+                var psn = self.d_scale_norm;
+                var pnb = n_blk;
+                var plt = c_u32;
+                var pinv = inv_toks;
+                var pmgn = max_grad_norm;
+                var args = [_]*anyopaque{ @ptrCast(&psq), @ptrCast(&pls), @ptrCast(&psn), @ptrCast(&pnb), @ptrCast(&plt), @ptrCast(&pinv), @ptrCast(&pmgn) };
+                cu.checkCu(cu.cuLaunchKernel(eng.k.finalize_grad_clip, 1, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "gclip");
+            }
+            if (self.opt_kind == .resolvent_adam) {
+                self.enqueueResolventAdamUpdate(eng, lr, beta1, beta2, eps, wd);
+            } else {
+                const sf: f64 = @floatFromInt(self.opt_step);
+                const ibc1: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, beta1), sf)));
+                const ibc2: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, beta2), sf)));
+                var pwf = self.d_W_f32;
+                var pwb = self.d_W_bf16;
+                var pg = self.d_grad_f32;
+                var pm = self.d_m_f32;
+                var pv = self.d_v_f32;
+                var psn = self.d_scale_norm;
+                var pnd = n_dec;
+                var pnt = n_tot;
+                var plr = lr;
+                var pb1 = beta1;
+                var pb2 = beta2;
+                var pib1 = ibc1;
+                var pib2 = ibc2;
+                var peps = eps;
+                var pwd = wd;
+                var args = [_]*anyopaque{ @ptrCast(&pwf), @ptrCast(&pwb), @ptrCast(&pg), @ptrCast(&pm), @ptrCast(&pv), @ptrCast(&psn), @ptrCast(&pnd), @ptrCast(&pnt), @ptrCast(&plr), @ptrCast(&pb1), @ptrCast(&pb2), @ptrCast(&pib1), @ptrCast(&pib2), @ptrCast(&peps), @ptrCast(&pwd) };
+                cu.checkCu(cu.cuLaunchKernel(eng.k.adamw_step_unified, (n_tot + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "adamw");
+            }
         }
 
         if (sync_telemetry) {

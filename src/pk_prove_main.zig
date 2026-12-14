@@ -1948,23 +1948,13 @@ pub fn main(init: std.process.Init) !void {
         cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 32, M, 32, 1.0, d_dAA, cu.CUDA_R_32F, st_3232, d_A, cu.CUDA_R_32F, st_32m, 1.0, d_dA, cu.CUDA_R_32F, st_32m, NC);
         cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, 32, D, 32, 1.0, d_AA, cu.CUDA_R_32F, st_3232, d_W, cu.CUDA_R_32F, st_32d, 0.0, d_df, cu.CUDA_R_32F, st_32d, NC);
         {
-            var pa = d_U;
-            var pb = d_AH0;
-            var pc = d_df;
-            var pbt = d_bt;
-            var po = d_df;
-            var pT = T;
-            var pD = D;
-            var pmode: u32 = 2;
-            var args = [_]*anyopaque{ @ptrCast(&pa), @ptrCast(&pb), @ptrCast(&pc), @ptrCast(&pbt), @ptrCast(&po), @ptrCast(&pT), @ptrCast(&pD), @ptrCast(&pmode) };
-            cu.checkCu(cu.cuLaunchKernel(pk.q2d_elem_op, (T * qd + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "q2dc_df");
-        }
-        {
             var pdU = d_dU;
             var pdA = d_dA;
             var pdQ = d_dQ;
             var pdB = d_dB;
-            var pdf = d_df;
+            var pU = d_U;
+            var pah0 = d_AH0;
+            var paaw = d_df;
             var pA = d_A;
             var pQ = d_Q;
             var pars = d_ars;
@@ -1976,7 +1966,7 @@ pub fn main(init: std.process.Init) !void {
             var pD = D;
             var pM = M;
             var pPs = P_s;
-            var args = [_]*anyopaque{ @ptrCast(&pdU), @ptrCast(&pdA), @ptrCast(&pdQ), @ptrCast(&pdB), @ptrCast(&pdf), @ptrCast(&pA), @ptrCast(&pQ), @ptrCast(&pars), @ptrCast(&pqrs), @ptrCast(&pgw), @ptrCast(&pdP), @ptrCast(&pdgw), @ptrCast(&pT), @ptrCast(&pD), @ptrCast(&pM), @ptrCast(&pPs) };
+            var args = [_]*anyopaque{ @ptrCast(&pdU), @ptrCast(&pdA), @ptrCast(&pdQ), @ptrCast(&pdB), @ptrCast(&pU), @ptrCast(&pah0), @ptrCast(&paaw), @ptrCast(&pA), @ptrCast(&pQ), @ptrCast(&pars), @ptrCast(&pqrs), @ptrCast(&pgw), @ptrCast(&pdP), @ptrCast(&pdgw), @ptrCast(&pT), @ptrCast(&pD), @ptrCast(&pM), @ptrCast(&pPs) };
             cu.checkCu(cu.cuLaunchKernel(pk.q2d_chunk_prep_bwd, (T + 3) / 4, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "q2dc_pb");
         }
 

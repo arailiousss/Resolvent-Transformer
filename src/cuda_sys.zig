@@ -89,6 +89,16 @@ pub extern "c" fn cuEventRecord(hEvent: CUevent, hStream: CUstream) CUresult;
 pub extern "c" fn cuEventSynchronize(hEvent: CUevent) CUresult;
 pub extern "c" fn cuEventElapsedTime(pMilliseconds: *f32, hStart: CUevent, hEnd: CUevent) CUresult;
 
+pub const CUgraph = ?*anyopaque;
+pub const CUgraphExec = ?*anyopaque;
+pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+pub extern "c" fn cuStreamBeginCapture_v2(hStream: CUstream, mode: c_int) CUresult;
+pub extern "c" fn cuStreamEndCapture(hStream: CUstream, phGraph: *CUgraph) CUresult;
+pub extern "c" fn cuGraphInstantiateWithFlags(phGraphExec: *CUgraphExec, hGraph: CUgraph, flags: u64) CUresult;
+pub extern "c" fn cuGraphLaunch(hGraphExec: CUgraphExec, hStream: CUstream) CUresult;
+pub extern "c" fn cuGraphDestroy(hGraph: CUgraph) CUresult;
+pub extern "c" fn cuGraphExecDestroy(hGraphExec: CUgraphExec) CUresult;
+
 // `cuBLAS` (`libcublas.so.13`) — Native `BF16` Tensor-Core GEMM with `FP32` Accumulation
 pub const CUDA_R_32F: c_int = 0;
 pub const CUDA_R_16BF: c_int = 14;

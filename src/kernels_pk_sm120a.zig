@@ -2813,7 +2813,9 @@ export fn q2d_chunk_prep_bwd(
     dA_f32: [*]addrspace(.global) const f32,
     dQ_f32: [*]addrspace(.global) const f32,
     dB_f32: [*]addrspace(.global) const f32,
-    diff_f32: [*]addrspace(.global) const f32,
+    U_f32: [*]addrspace(.global) const f32,
+    saved_AH0_f32: [*]addrspace(.global) const f32,
+    AAW_f32: [*]addrspace(.global) const f32,
     A_f32: [*]addrspace(.global) const f32,
     Q_f32: [*]addrspace(.global) const f32,
     a_rstd_f32: [*]addrspace(.global) const f32,
@@ -2847,7 +2849,12 @@ export fn q2d_chunk_prep_bwd(
         out_dP_bf16[p_base + 4 * k + 2] = f32ToBf16Bits(dU_f32[po + 2 * qd_u]);
         out_dP_bf16[p_base + 4 * k + 3] = f32ToBf16Bits(dU_f32[po + 3 * qd_u]);
         const db = Quat{ .r = dB_f32[po], .x = dB_f32[po + qd_u], .y = dB_f32[po + 2 * qd_u], .z = dB_f32[po + 3 * qd_u] };
-        const df = Quat{ .r = diff_f32[po], .x = diff_f32[po + qd_u], .y = diff_f32[po + 2 * qd_u], .z = diff_f32[po + 3 * qd_u] };
+        const df = Quat{
+            .r = U_f32[po] - saved_AH0_f32[po] - AAW_f32[po],
+            .x = U_f32[po + qd_u] - saved_AH0_f32[po + qd_u] - AAW_f32[po + qd_u],
+            .y = U_f32[po + 2 * qd_u] - saved_AH0_f32[po + 2 * qd_u] - AAW_f32[po + 2 * qd_u],
+            .z = U_f32[po + 3 * qd_u] - saved_AH0_f32[po + 3 * qd_u] - AAW_f32[po + 3 * qd_u],
+        };
         acc = qAdd(acc, qMul(db, qConj(df)));
     }
     var zp: u32 = D + 2 * M + lane;

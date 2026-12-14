@@ -1229,6 +1229,7 @@ pub fn main(init: std.process.Init) !void {
             (@as(usize, L) + 2) * max_t_m * @as(usize, D) * 44 +
             @as(usize, L) * nc_m * @as(usize, alt_m) * @as(usize, D) * 8 +
             @as(usize, L) * nc_m * @as(usize, alt_m) * @as(usize, alt_m) * 8 +
+            @as(usize, L / 2) * 2 * nc_m * 65536 * 4 +
             pk_st_bytes * 7 +
             512 * 1024 * 1024;
         const work_m: usize = @max(@as(usize, 1536 * 1024 * 1024), est_work_m);
