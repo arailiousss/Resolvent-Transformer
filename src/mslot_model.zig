@@ -2538,8 +2538,9 @@ pub const MslotModel = struct {
                 }
             }
         }
-        // Moonlight dimension-invariant RMS match: lr_muon = 0.2 * sqrt(max(R, C)) * lr
-        const lr_muon: f32 = 0.2 * @sqrt(@as(f32, @floatFromInt(@max(R, C)))) * lr;
+        // Moonlight + linear depth-aware uP RMS match: lr_muon = 0.2 * sqrt(max(R, C)) / (L / 4) * lr
+        const depth_div: f32 = @max(@as(f32, 1.0), @as(f32, @floatFromInt(self.layout.L)) * 0.25);
+        const lr_muon: f32 = (0.2 * @sqrt(@as(f32, @floatFromInt(@max(R, C)))) / depth_div) * lr;
         const lr_wd: f32 = lr * wd;
         {
             var pwf = d_wf_mat;
