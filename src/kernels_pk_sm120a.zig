@@ -2981,6 +2981,7 @@ export fn muon_nesterov_sq(
     grad_f32: [*]addrspace(.global) f32,
     m_f32: [*]addrspace(.global) f32,
     scale_and_norm_f32: [*]addrspace(.global) const f32,
+    mat_offs: [*]addrspace(.global) const u64,
     out_X_f32: [*]addrspace(.global) f32,
     out_part_sq: [*]addrspace(.global) f32,
     mat_elems: u32,
@@ -2992,18 +2993,20 @@ export fn muon_nesterov_sq(
     const warp = tid >> 5;
     const lane = tid & 31;
     const s = scale_and_norm_f32[0];
-    const base: usize = @as(usize, mat) * @as(usize, mat_elems);
+    const src_base: usize = @intCast(mat_offs[mat]);
+    const dst_base: usize = @as(usize, mat) * @as(usize, mat_elems);
     const stride: u32 = 16 * 256;
     var i: u32 = blk * 256 + tid;
     var acc: f32 = 0.0;
     while (i < mat_elems) : (i += stride) {
-        const idx = base + @as(usize, i);
-        const g = grad_f32[idx] * s;
-        grad_f32[idx] = 0.0;
-        const m_new = fmaF32(beta1, m_f32[idx], (1.0 - beta1) * g);
-        m_f32[idx] = m_new;
+        const sidx = src_base + @as(usize, i);
+        const didx = dst_base + @as(usize, i);
+        const g = grad_f32[sidx] * s;
+        grad_f32[sidx] = 0.0;
+        const m_new = fmaF32(beta1, m_f32[sidx], (1.0 - beta1) * g);
+        m_f32[sidx] = m_new;
         const b = fmaF32(beta1, m_new, g);
-        out_X_f32[idx] = b;
+        out_X_f32[didx] = b;
         acc = fmaF32(b, b, acc);
     }
     const ws = warpSumF32(acc);
@@ -3064,18 +3067,28 @@ export fn muon_ns_step_bf16(
 export fn muon_apply_update(
     W_f32: [*]addrspace(.global) f32,
     W_bf16: [*]addrspace(.global) u16,
+    mat_offs: [*]addrspace(.global) const u64,
     X_bf16: [*]addrspace(.global) const u16,
-    n_elems: u32,
+    mat_elems: u32,
     lr_muon: f32,
     lr_wd: f32,
 ) callconv(.nvptx_kernel) void {
-    const idx = ctaidX() * 256 + tidX();
-    if (idx >= n_elems) return;
-    var w = W_f32[idx];
-    w = fmaF32(-lr_wd, w, w);
-    w = fmaF32(-lr_muon, bf16BitsToF32(X_bf16[idx]), w);
-    W_f32[idx] = w;
-    W_bf16[idx] = f32ToBf16Bits(w);
+    const mat = ctaidX();
+    const blk = ctaidY();
+    const tid = tidX();
+    const dst_base: usize = @intCast(mat_offs[mat]);
+    const src_base: usize = @as(usize, mat) * @as(usize, mat_elems);
+    const stride: u32 = 16 * 256;
+    var i: u32 = blk * 256 + tid;
+    while (i < mat_elems) : (i += stride) {
+        const didx = dst_base + @as(usize, i);
+        const sidx = src_base + @as(usize, i);
+        var w = W_f32[didx];
+        w = fmaF32(-lr_wd, w, w);
+        w = fmaF32(-lr_muon, bf16BitsToF32(X_bf16[sidx]), w);
+        W_f32[didx] = w;
+        W_bf16[didx] = f32ToBf16Bits(w);
+    }
 }
 
 export fn muon_radam_emb_bias(

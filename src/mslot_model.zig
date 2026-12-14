@@ -461,6 +461,10 @@ pub const MslotModel = struct {
     d_live_state_f32: cu.CUdeviceptr, // [L, M, D] (even layers use row 0 `[D]`, odd layers use `[M, D]`)
     d_partial_sq: cu.CUdeviceptr,
     d_scale_norm: cu.CUdeviceptr,
+    d_muon_sq_offs: cu.CUdeviceptr = 0,
+    n_muon_sq: u32 = 0,
+    d_muon_rc_offs: cu.CUdeviceptr = 0,
+    n_muon_rc: u32 = 0,
     opt_step: u64 = 0,
     graph_exec: cu.CUgraphExec = null,
     graph_c: u32 = 0,
@@ -491,6 +495,37 @@ pub const MslotModel = struct {
         const d_v_f32 = eng.perm_arena.alloc(v_len * @sizeOf(f32));
         const d_partial_sq = eng.perm_arena.alloc(256 * @sizeOf(f32));
         const d_scale_norm = eng.perm_arena.alloc(8 * @sizeOf(f32));
+        // Precompute GPU offset tables for 100%-batched Muon Newton-Schulz (1 square batch + 1 rect batch)
+        var sq_offs_host: [256]u64 = undefined;
+        var rc_offs_host: [64]u64 = undefined;
+        var n_sq: u32 = 0;
+        var n_rc: u32 = 0;
+        const dd_u: usize = @as(usize, D) * @as(usize, D);
+        for (0..L) |li| {
+            sq_offs_host[n_sq] = @intCast(lay.offWOut(li));
+            n_sq += 1;
+            const w_off = lay.offWIn(li);
+            if (lay.isPk(li)) {
+                for (0..6) |k| {
+                    sq_offs_host[n_sq] = @intCast(w_off + k * dd_u);
+                    n_sq += 1;
+                }
+            } else if (lay.is1d(li)) {
+                sq_offs_host[n_sq] = @intCast(w_off);
+                n_sq += 1;
+                sq_offs_host[n_sq] = @intCast(w_off + dd_u);
+                n_sq += 1;
+            } else {
+                sq_offs_host[n_sq] = @intCast(w_off);
+                n_sq += 1;
+                rc_offs_host[n_rc] = @intCast(w_off + dd_u);
+                n_rc += 1;
+            }
+        }
+        const d_muon_sq_offs = eng.perm_arena.alloc(@max(@as(usize, 1), @as(usize, n_sq)) * @sizeOf(u64));
+        const d_muon_rc_offs = eng.perm_arena.alloc(@max(@as(usize, 1), @as(usize, n_rc)) * @sizeOf(u64));
+        if (n_sq > 0) cu.checkCu(cu.cuMemcpyHtoDAsync_v2(d_muon_sq_offs, &sq_offs_host[0], @as(usize, n_sq) * @sizeOf(u64), eng.stream), "up sq_offs");
+        if (n_rc > 0) cu.checkCu(cu.cuMemcpyHtoDAsync_v2(d_muon_rc_offs, &rc_offs_host[0], @as(usize, n_rc) * @sizeOf(u64), eng.stream), "up rc_offs");
 
         const host_w = try gpa.alloc(f32, lay.n_total);
         defer gpa.free(host_w);
@@ -563,6 +598,10 @@ pub const MslotModel = struct {
             .d_live_state_f32 = d_live_state_f32,
             .d_partial_sq = d_partial_sq,
             .d_scale_norm = d_scale_norm,
+            .d_muon_sq_offs = d_muon_sq_offs,
+            .n_muon_sq = n_sq,
+            .d_muon_rc_offs = d_muon_rc_offs,
+            .n_muon_rc = n_rc,
         };
     }
 
@@ -2395,10 +2434,10 @@ pub const MslotModel = struct {
             cu.checkCu(cu.cuLaunchKernel(self.mk.muon_radam_emb_bias, (n_emb + n_bias + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "muon_emb_upd");
         }
 
-        // 2. Muon (Nesterov + 5-step Quintic Newton-Schulz in BF16 Tensor Cores) with zero dead rows!
+        // 2. Muon (100%-batched Nesterov + 5-step Quintic Newton-Schulz in BF16 Tensor Cores, zero dead rows!)
         const mark = eng.work_arena.mark();
         defer eng.work_arena.resetTo(mark);
-        const max_sq_batch: usize = @max(@as(usize, self.layout.L), @as(usize, 2));
+        const max_sq_batch: usize = @max(@as(usize, self.n_muon_sq), @as(usize, 1));
         const max_elems: usize = max_sq_batch * d_usz * d_usz;
         const d_X_f32 = eng.work_arena.alloc(max_elems * @sizeOf(f32));
         const d_A_f32 = eng.work_arena.alloc(max_elems * @sizeOf(f32));
@@ -2408,27 +2447,21 @@ pub const MslotModel = struct {
         const d_B_bf16 = eng.work_arena.alloc(max_elems * @sizeOf(u16));
         const d_psq = eng.work_arena.alloc(max_sq_batch * 16 * @sizeOf(f32));
 
-        // 2a. All L W_out[0..L-1] matrices ([L, D, D]) in one batched BF16 Tensor-Core NS-5 call
-        self.runMuonRectBatch(eng, self.layout.base_W_out, self.layout.L, D, D, lr, wd, d_X_f32, d_A_f32, d_A2_f32, d_X_bf16, d_A_bf16, d_B_bf16, d_psq);
-        // 2b. Per-layer W_in[l]: 1D has [2, D, D]; 2D has [1, D, D] (W_u) + [1, P-D, D] (W_aqb, zero dead rows!)
-        for (0..self.layout.L) |l| {
-            const off_l = self.layout.offWIn(l);
-            if (self.layout.isPk(l)) {
-                self.runMuonRectBatch(eng, off_l, 6, D, D, lr, wd, d_X_f32, d_A_f32, d_A2_f32, d_X_bf16, d_A_bf16, d_B_bf16, d_psq);
-            } else if (self.layout.is1d(l)) {
-                self.runMuonRectBatch(eng, off_l, 2, D, D, lr, wd, d_X_f32, d_A_f32, d_A2_f32, d_X_bf16, d_A_bf16, d_B_bf16, d_psq);
-            } else {
-                const r_aqb: u32 = self.layout.P - D;
-                self.runMuonRectBatch(eng, off_l, 1, D, D, lr, wd, d_X_f32, d_A_f32, d_A2_f32, d_X_bf16, d_A_bf16, d_B_bf16, d_psq);
-                self.runMuonRectBatch(eng, off_l + d_usz * d_usz, 1, r_aqb, D, lr, wd, d_X_f32, d_A_f32, d_A2_f32, d_X_bf16, d_A_bf16, d_B_bf16, d_psq);
-            }
+        // 2a. ALL square [D, D] matrices (W_out + 1D W_u/W_g + 2D W_u) in ONE batched BF16 Tensor-Core NS-5 call!
+        if (self.n_muon_sq > 0) {
+            self.runMuonRectBatch(eng, self.d_muon_sq_offs, self.n_muon_sq, D, D, lr, wd, d_X_f32, d_A_f32, d_A2_f32, d_X_bf16, d_A_bf16, d_B_bf16, d_psq);
+        }
+        // 2b. ALL 2D rectangular W_aqb ([P-D, D]) matrices in ONE tiny batched rectangular NS-5 call!
+        if (self.n_muon_rc > 0) {
+            const r_aqb: u32 = self.layout.P - D;
+            self.runMuonRectBatch(eng, self.d_muon_rc_offs, self.n_muon_rc, r_aqb, D, lr, wd, d_X_f32, d_A_f32, d_A2_f32, d_X_bf16, d_A_bf16, d_B_bf16, d_psq);
         }
     }
 
     fn runMuonRectBatch(
         self: *const MslotModel,
         eng: *const mg.GpuEngineV6,
-        elem_off: usize,
+        d_mat_offs: cu.CUdeviceptr,
         n_mat: u32,
         R: u32,
         C: u32,
@@ -2444,22 +2477,17 @@ pub const MslotModel = struct {
     ) void {
         const mat_elems: u32 = R * C;
         const tot_mat_elems: u32 = n_mat * mat_elems;
-        const off_f32: u64 = @as(u64, elem_off) * @sizeOf(f32);
-        const off_bf16: u64 = @as(u64, elem_off) * @sizeOf(u16);
-        const d_g_mat = self.d_grad_f32 + off_f32;
-        const d_m_mat = self.d_m_f32 + off_f32;
-        const d_wf_mat = self.d_W_f32 + off_f32;
-        const d_wb_mat = self.d_W_bf16 + off_bf16;
         const mu_beta: f32 = 0.95;
         {
-            var pg = d_g_mat;
-            var pm = d_m_mat;
+            var pg = self.d_grad_f32;
+            var pm = self.d_m_f32;
             var psn = self.d_scale_norm;
+            var poffs = d_mat_offs;
             var px = d_X_f32;
             var ppsq = d_psq;
             var pme = mat_elems;
             var pb = mu_beta;
-            var args = [_]*anyopaque{ @ptrCast(&pg), @ptrCast(&pm), @ptrCast(&psn), @ptrCast(&px), @ptrCast(&ppsq), @ptrCast(&pme), @ptrCast(&pb) };
+            var args = [_]*anyopaque{ @ptrCast(&pg), @ptrCast(&pm), @ptrCast(&psn), @ptrCast(&poffs), @ptrCast(&px), @ptrCast(&ppsq), @ptrCast(&pme), @ptrCast(&pb) };
             cu.checkCu(cu.cuLaunchKernel(self.mk.muon_nesterov_sq, n_mat, 16, 1, 256, 1, 1, 0, eng.stream, &args, null), "muon_nest");
         }
         {
@@ -2543,14 +2571,15 @@ pub const MslotModel = struct {
         const lr_muon: f32 = (0.2 * @sqrt(@as(f32, @floatFromInt(@max(R, C)))) / depth_div) * lr;
         const lr_wd: f32 = lr * wd;
         {
-            var pwf = d_wf_mat;
-            var pwb = d_wb_mat;
+            var pwf = self.d_W_f32;
+            var pwb = self.d_W_bf16;
+            var poffs = d_mat_offs;
             var px = d_X_bf16;
-            var pn = tot_mat_elems;
+            var pme = mat_elems;
             var plrm = lr_muon;
             var plrw = lr_wd;
-            var args = [_]*anyopaque{ @ptrCast(&pwf), @ptrCast(&pwb), @ptrCast(&px), @ptrCast(&pn), @ptrCast(&plrm), @ptrCast(&plrw) };
-            cu.checkCu(cu.cuLaunchKernel(self.mk.muon_apply_update, blks_x, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "muon_apply");
+            var args = [_]*anyopaque{ @ptrCast(&pwf), @ptrCast(&pwb), @ptrCast(&poffs), @ptrCast(&px), @ptrCast(&pme), @ptrCast(&plrm), @ptrCast(&plrw) };
+            cu.checkCu(cu.cuLaunchKernel(self.mk.muon_apply_update, n_mat, 16, 1, 256, 1, 1, 0, eng.stream, &args, null), "muon_apply");
         }
     }
 
