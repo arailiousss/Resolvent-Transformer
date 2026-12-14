@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const mg = @import("model_gpu.zig");
+const mm = @import("mslot_model.zig");
 const cu = mg.cu;
 
 const mslot_cubin = @embedFile("mslot_sm120a_cubin");
@@ -1456,6 +1457,9 @@ pub fn main(init: std.process.Init) !void {
     var steps_mult: usize = 1;
     var proof_only = false;
     var alt_1d = false;
+    var use_v6 = false;
+    var quat_1d = false;
+    var quat_2d = false;
 
     var args = try init.minimal.args.iterateAllocator(gpa);
     defer args.deinit();
@@ -1475,11 +1479,25 @@ pub fn main(init: std.process.Init) !void {
             proof_only = true;
         } else if (std.mem.eql(u8, arg, "--alt")) {
             alt_1d = true;
+        } else if (std.mem.eql(u8, arg, "--use-v6")) {
+            use_v6 = true;
+        } else if (std.mem.eql(u8, arg, "--quat-1d")) {
+            use_v6 = true;
+            quat_1d = true;
+        } else if (std.mem.eql(u8, arg, "--quat-2d")) {
+            use_v6 = true;
+            quat_2d = true;
         }
     }
 
     var eng = mg.GpuEngineV6.init(256 * 1024 * 1024, 2048 * 1024 * 1024);
     defer eng.deinit();
+
+    if (use_v6) {
+        try runV6Probes(&eng, gpa, D, L, M, lr, steps_mult, quat_1d, quat_2d);
+        return;
+    }
+
     const mk = MslotKernels.init();
 
     try runFp64Proof(&eng, &mk, gpa, alt_1d);
@@ -1562,6 +1580,190 @@ pub fn main(init: std.process.Init) !void {
         const tr = try trainMslotProbe(&eng, &mk, gpa, D, L, M, alt_1d, lr, Dyck3Gen, g_tr, 32, 128, 600 * steps_mult, 6001);
         const id = try evalMslotProbe(&tr.model, &eng, &mk, gpa, Dyck3Gen, g_tr, 160, 128, 9601, null);
         const ood = try evalMslotProbe(&tr.model, &eng, &mk, gpa, Dyck3Gen, g_ood, 160, 512, 9602, null);
+        print("[6. Dyck-3 Brackets   ] ({d:5.2}s, tr_loss={d:.3}) | L=128 ID: {d:6.2}% | L=512 d<=22 OOD: {d:6.2}%  (chance 33.3%)\n", .{ tr.sec, tr.loss, id, ood });
+    }
+    print("================================================================================\n", .{});
+}
+
+fn evalV6Probe(
+    model: *mm.MslotModel,
+    eng: *mg.GpuEngineV6,
+    gpa: std.mem.Allocator,
+    comptime GenFn: type,
+    gen_fn: GenFn,
+    n_eps: usize,
+    C: u32,
+    eval_seed: u64,
+    tail_only: ?usize,
+) !f64 {
+    const c_usz: usize = C;
+    const max_bs: usize = @max(@as(usize, 1), @min(n_eps, mg.DMA_MAX_TOKS / c_usz));
+    const seq = try gpa.alloc(i16, max_bs * c_usz);
+    defer gpa.free(seq);
+    const tgt = try gpa.alloc(i32, max_bs * c_usz);
+    defer gpa.free(tgt);
+    const scores = try gpa.alloc(f32, max_bs * c_usz * 256);
+    defer gpa.free(scores);
+
+    const mark = eng.work_arena.mark();
+    defer eng.work_arena.resetTo(mark);
+    const d_loss = eng.work_arena.alloc(max_bs * c_usz * @sizeOf(f32));
+    const d_sc = eng.work_arena.alloc(max_bs * c_usz * 256 * @sizeOf(f32));
+    const st_bytes = @as(usize, model.layout.L) * max_bs * @as(usize, model.layout.M) * @as(usize, model.layout.D) * @sizeOf(f32);
+    const d_st = eng.work_arena.alloc(st_bytes);
+    model.out_scores_capture = d_sc;
+    defer model.out_scores_capture = 0;
+
+    var prng = std.Random.DefaultPrng.init(eval_seed);
+    const rng = prng.random();
+    var ok: usize = 0;
+    var tot: usize = 0;
+    var done: usize = 0;
+    while (done < n_eps) {
+        const bs = @min(max_bs, n_eps - done);
+        const t_usz = bs * c_usz;
+        gen_fn.fillBatch(rng, seq[0..t_usz], tgt[0..t_usz], bs, c_usz);
+        cu.checkCu(cu.cuMemsetD8Async(d_st, 0, @as(usize, model.layout.L) * bs * @as(usize, model.layout.M) * @as(usize, model.layout.D) * @sizeOf(f32), eng.stream), "z ev st");
+        model.enqueueForwardBackward(eng, seq[0..t_usz], tgt[0..t_usz], d_st, @intCast(bs), C, false, d_loss);
+        cu.checkCu(cu.cuMemcpyDtoHAsync_v2(scores.ptr, d_sc, t_usz * 256 * @sizeOf(f32), eng.stream), "dl sc");
+        eng.sync();
+        const t_start: usize = if (tail_only) |tail| (if (c_usz > tail) c_usz - tail else 0) else 0;
+        for (0..bs) |bi| {
+            for (t_start..c_usz) |ti| {
+                const idx = bi * c_usz + ti;
+                const y = tgt[idx];
+                if (y >= 0 and y < 256) {
+                    const row = scores[idx * 256 ..][0..256];
+                    var bk: i32 = 0;
+                    var bv: f32 = row[0];
+                    for (1..256) |k| {
+                        if (row[k] > bv) {
+                            bv = row[k];
+                            bk = @intCast(k);
+                        }
+                    }
+                    if (bk == y) ok += 1;
+                    tot += 1;
+                }
+            }
+        }
+        done += bs;
+    }
+    return if (tot > 0) 100.0 * @as(f64, @floatFromInt(ok)) / @as(f64, @floatFromInt(tot)) else 0.0;
+}
+
+fn trainV6Probe(
+    eng: *mg.GpuEngineV6,
+    gpa: std.mem.Allocator,
+    D: u32,
+    L: u32,
+    M: u32,
+    lr: f32,
+    quat_1d: bool,
+    quat_2d: bool,
+    comptime GenFn: type,
+    gen_fn: GenFn,
+    B: u32,
+    C: u32,
+    steps: usize,
+    seed: u64,
+) !struct { model: mm.MslotModel, sec: f64, loss: f64 } {
+    var model = try mm.MslotModel.init(eng, gpa, D, L, M, 2026);
+    model.quat_1d = quat_1d;
+    model.quat_2d = quat_2d;
+    const t_usz: usize = @as(usize, B) * @as(usize, C);
+    const seq = try gpa.alloc(i16, t_usz);
+    defer gpa.free(seq);
+    const tgt = try gpa.alloc(i32, t_usz);
+    defer gpa.free(tgt);
+    const loss_h = try gpa.alloc(f32, t_usz);
+    defer gpa.free(loss_h);
+
+    const mark = eng.work_arena.mark();
+    defer eng.work_arena.resetTo(mark);
+    const d_loss = eng.work_arena.alloc(t_usz * @sizeOf(f32));
+    const st_bytes = @as(usize, L) * @as(usize, B) * @as(usize, M) * @as(usize, D) * @sizeOf(f32);
+    const d_st = eng.work_arena.alloc(st_bytes);
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    const t0 = mg.monotonicNowNs();
+    var last_loss: f64 = 0.0;
+
+    for (0..steps) |st| {
+        gen_fn.fillBatch(rng, seq, tgt, B, C);
+        var nv: usize = 0;
+        for (tgt) |y| if (y >= 0 and y < 256) { nv += 1; };
+        if (nv == 0) continue;
+        cu.checkCu(cu.cuMemsetD32Async(model.d_grad_f32, 0, model.layout.n_total, eng.stream), "z g");
+        cu.checkCu(cu.cuMemsetD8Async(d_st, 0, st_bytes, eng.stream), "z st");
+        model.enqueueForwardBackward(eng, seq, tgt, d_st, B, C, true, d_loss);
+        model.stepBatchAdamW(eng, nv, cosineLr(lr, st, steps), 0.01, 1.0);
+        if (st + 1 == steps) {
+            cu.checkCu(cu.cuMemcpyDtoHAsync_v2(loss_h.ptr, d_loss, t_usz * @sizeOf(f32), eng.stream), "dl l");
+            eng.sync();
+            var sl: f64 = 0.0;
+            for (0..t_usz) |i| if (tgt[i] >= 0 and tgt[i] < 256) { sl += loss_h[i]; };
+            last_loss = sl / @as(f64, @floatFromInt(nv));
+        }
+    }
+    eng.sync();
+    return .{ .model = model, .sec = @as(f64, @floatFromInt(mg.monotonicNowNs() - t0)) / 1.0e9, .loss = last_loss };
+}
+
+fn runV6Probes(eng: *mg.GpuEngineV6, gpa: std.mem.Allocator, D: u32, L: u32, M: u32, lr: f32, steps_mult: usize, quat_1d: bool, quat_2d: bool) !void {
+    const tag = if (quat_1d and quat_2d) "H x H (QUAT-1D + QUAT-2D)" else if (quat_1d) "H x R (QUAT-1D)" else if (quat_2d) "R x H (QUAT-2D)" else "R x R (BASELINE)";
+    print("================================================================================\n", .{});
+    print("  RESOLVENT TRANSFORMER {s} — 6-PROBE MECHANISTIC SUITE (D={d}, L={d}, M={d}, LR={d:.4})\n", .{ tag, D, L, M, lr });
+    print("================================================================================\n", .{});
+    const pmark = eng.perm_arena.mark();
+    {
+        eng.perm_arena.resetTo(pmark);
+        var tr = try trainV6Probe(eng, gpa, D, L, M, lr, quat_1d, quat_2d, InductionGen, .{}, 32, 128, 600 * steps_mult, 1001);
+        const id = try evalV6Probe(&tr.model, eng, gpa, InductionGen, .{}, 256, 128, 9101, null);
+        const ood = try evalV6Probe(&tr.model, eng, gpa, InductionGen, .{}, 256, 512, 9102, null);
+        print("[1. Induction Heads   ] ({d:5.2}s, tr_loss={d:.3}) | L=128 ID: {d:6.2}% | L=512 (4x OOD): {d:6.2}%  (chance 1.56%)\n", .{ tr.sec, tr.loss, id, ood });
+    }
+    for ([_]struct { p: usize, C: u32, B: u32, st: usize }{
+        .{ .p = 4, .C = 64, .B = 32, .st = 400 },
+        .{ .p = 8, .C = 96, .B = 32, .st = 500 },
+        .{ .p = 16, .C = 128, .B = 32, .st = 600 },
+        .{ .p = 24, .C = 160, .B = 32, .st = 800 },
+    }) |sp| {
+        eng.perm_arena.resetTo(pmark);
+        const g = MqarGen{ .n_pairs = sp.p };
+        var tr = try trainV6Probe(eng, gpa, D, L, M, lr, quat_1d, quat_2d, MqarGen, g, sp.B, sp.C, sp.st * steps_mult, 2000 + sp.p);
+        const acc = try evalV6Probe(&tr.model, eng, gpa, MqarGen, g, 256, sp.C, 9200 + sp.p, null);
+        print("[2. MQAR-{d:2} pairs     ] ({d:5.2}s, tr_loss={d:.3}) | L={d:3} Acc: {d:6.2}%  (chance 1.56%)\n", .{ sp.p, tr.sec, tr.loss, sp.C, acc });
+    }
+    {
+        eng.perm_arena.resetTo(pmark);
+        var tr = try trainV6Probe(eng, gpa, D, L, M, lr, quat_1d, quat_2d, SelectiveCopyGen, .{}, 32, 256, 600 * steps_mult, 3001);
+        const id = try evalV6Probe(&tr.model, eng, gpa, SelectiveCopyGen, .{}, 256, 256, 9301, null);
+        const ood = try evalV6Probe(&tr.model, eng, gpa, SelectiveCopyGen, .{}, 256, 1024, 9302, null);
+        print("[3. Selective Copy 16B] ({d:5.2}s, tr_loss={d:.3}) | L=256 ID: {d:6.2}% | L=1024 (4x OOD): {d:6.2}%  (chance 6.25%)\n", .{ tr.sec, tr.loss, id, ood });
+    }
+    {
+        eng.perm_arena.resetTo(pmark);
+        var tr = try trainV6Probe(eng, gpa, D, L, M, lr, quat_1d, quat_2d, ParityGen, .{}, 32, 64, 600 * steps_mult, 4001);
+        const id = try evalV6Probe(&tr.model, eng, gpa, ParityGen, .{}, 256, 64, 9401, 8);
+        const ood = try evalV6Probe(&tr.model, eng, gpa, ParityGen, .{}, 256, 256, 9402, 8);
+        print("[4. Running Parity Z2 ] ({d:5.2}s, tr_loss={d:.3}) | L=64 ID:  {d:6.2}% | L=256 (4x OOD):  {d:6.2}%  (chance 50.0%)\n", .{ tr.sec, tr.loss, id, ood });
+    }
+    {
+        eng.perm_arena.resetTo(pmark);
+        var tr = try trainV6Probe(eng, gpa, D, L, M, lr, quat_1d, quat_2d, S5Gen, .{}, 64, 32, 800 * steps_mult, 5001);
+        const id = try evalV6Probe(&tr.model, eng, gpa, S5Gen, .{}, 512, 32, 9501, 8);
+        const ood = try evalV6Probe(&tr.model, eng, gpa, S5Gen, .{}, 512, 96, 9502, 8);
+        print("[5. S_5 Permutations  ] ({d:5.2}s, tr_loss={d:.3}) | 32-sw ID: {d:6.2}% | 96-sw (3x OOD):  {d:6.2}%  (chance 0.83%)\n", .{ tr.sec, tr.loss, id, ood });
+    }
+    {
+        eng.perm_arena.resetTo(pmark);
+        const g_tr = Dyck3Gen{ .max_d = 10, .min_d = 3 };
+        const g_ood = Dyck3Gen{ .max_d = 22, .min_d = 14 };
+        var tr = try trainV6Probe(eng, gpa, D, L, M, lr, quat_1d, quat_2d, Dyck3Gen, g_tr, 32, 128, 600 * steps_mult, 6001);
+        const id = try evalV6Probe(&tr.model, eng, gpa, Dyck3Gen, g_tr, 160, 128, 9601, null);
+        const ood = try evalV6Probe(&tr.model, eng, gpa, Dyck3Gen, g_ood, 160, 512, 9602, null);
         print("[6. Dyck-3 Brackets   ] ({d:5.2}s, tr_loss={d:.3}) | L=128 ID: {d:6.2}% | L=512 d<=22 OOD: {d:6.2}%  (chance 33.3%)\n", .{ tr.sec, tr.loss, id, ood });
     }
     print("================================================================================\n", .{});

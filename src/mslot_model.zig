@@ -451,6 +451,7 @@ pub const MslotModel = struct {
     complex_2d: bool = false,
     quat_2d: bool = false,
     dendritic: bool = false,
+    out_scores_capture: cu.CUdeviceptr = 0,
     v_len: usize,
     d_W_f32: cu.CUdeviceptr,
     d_W_bf16: cu.CUdeviceptr,
@@ -1268,6 +1269,9 @@ pub const MslotModel = struct {
         const d_Xn_L = d_Xn + l_usz * td_bf16;
         const d_rstd_L = d_rstd + l_usz * t_f32;
         cu.gemmRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_T, T, 256, D, 1.0, d_Xn_L, cu.CUDA_R_16BF, self.ptrWBf16(self.layout.offE()), cu.CUDA_R_16BF, 0.0, d_scores, cu.CUDA_R_32F);
+        if (self.out_scores_capture != 0) {
+            cu.checkCu(cu.cuMemcpyDtoDAsync_v2(self.out_scores_capture, d_scores, t_usz * 256 * @sizeOf(f32), eng.stream), "cap sc");
+        }
         {
             var psc = d_scores;
             var ptg = d_tgt;
@@ -2082,6 +2086,55 @@ pub const MslotModel = struct {
         self.enqueueForwardBackward(eng, seq, tgt, d_batch_state, B, C, do_backward, d_loss);
         cu.checkCu(cu.cuMemcpyDtoHAsync_v2(host_loss_out.ptr, d_loss, t_usz * @sizeOf(f32), eng.stream), "dl loss");
         eng.sync();
+    }
+
+    pub fn stepBatchAdamW(self: *MslotModel, eng: *mg.GpuEngineV6, n_valid: usize, lr: f32, wd: f32, max_grad_norm: f32) void {
+        self.opt_step += 1;
+        const inv_toks: f32 = 1.0 / @as(f32, @floatFromInt(@max(@as(usize, 1), n_valid)));
+        const n_tot: u32 = @intCast(self.layout.n_total);
+        const n_dec: u32 = @intCast(self.layout.n_decay);
+        const n_blk: u32 = @min(@as(u32, 256), (n_tot + 255) / 256);
+        {
+            var pg = self.d_grad_f32;
+            var psq = self.d_partial_sq;
+            var pnt = n_tot;
+            var pinv = inv_toks;
+            var args = [_]*anyopaque{ @ptrCast(&pg), @ptrCast(&psq), @ptrCast(&pnt), @ptrCast(&pinv) };
+            cu.checkCu(cu.cuLaunchKernel(eng.k.grad_norm_partial_sq, n_blk, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "gnorm");
+        }
+        {
+            var psq = self.d_partial_sq;
+            var pls: cu.CUdeviceptr = 0;
+            var psn = self.d_scale_norm;
+            var pnb = n_blk;
+            var plt: u32 = 0;
+            var pinv = inv_toks;
+            var pmgn = max_grad_norm;
+            var args = [_]*anyopaque{ @ptrCast(&psq), @ptrCast(&pls), @ptrCast(&psn), @ptrCast(&pnb), @ptrCast(&plt), @ptrCast(&pinv), @ptrCast(&pmgn) };
+            cu.checkCu(cu.cuLaunchKernel(eng.k.finalize_grad_clip, 1, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "gclip");
+        }
+        const sf: f64 = @floatFromInt(self.opt_step);
+        const b1: f32 = 0.9;
+        const b2: f32 = 0.999;
+        const ibc1: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, b1, sf)));
+        const ibc2: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, b2, sf)));
+        var pwf = self.d_W_f32;
+        var pwb = self.d_W_bf16;
+        var pg = self.d_grad_f32;
+        var pm = self.d_m_f32;
+        var pv = self.d_v_f32;
+        var psn = self.d_scale_norm;
+        var pnt = n_tot;
+        var pnd = n_dec;
+        var plr = lr;
+        var pb1 = b1;
+        var pb2 = b2;
+        var peps: f32 = 1.0e-8;
+        var pwd = wd;
+        var pi1 = ibc1;
+        var pi2 = ibc2;
+        var args = [_]*anyopaque{ @ptrCast(&pwf), @ptrCast(&pwb), @ptrCast(&pg), @ptrCast(&pm), @ptrCast(&pv), @ptrCast(&psn), @ptrCast(&pnd), @ptrCast(&pnt), @ptrCast(&plr), @ptrCast(&pb1), @ptrCast(&pb2), @ptrCast(&pi1), @ptrCast(&pi2), @ptrCast(&peps), @ptrCast(&pwd) };
+        cu.checkCu(cu.cuLaunchKernel(eng.k.adamw_step_unified, (n_tot + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "adamw_b");
     }
 
     pub fn stepTrainSinglePipeAsyncGpu(
