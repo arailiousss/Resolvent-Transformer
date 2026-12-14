@@ -81,15 +81,15 @@ Resolvent Transformer did not appear in a vacuum. Below are the exact architectu
 ## 3. Benchmarks & Controlled Ablations
 
 ### A. Mechanistic Expressivity Probes (`0.85M` Params, `D = 256, L = 4`)
-Evaluated from scratch with zero `conv1d`, zero `MLP`, and zero `exp`:
+Evaluated from scratch with zero `conv1d`, zero `MLP`, and zero `exp` (`resolvent-mslot --alt --d 256 --l 4 --m 64 --lr 2e-3 --steps-mult 2`, plus `--quat-1d --quat-2d` for `ℍ × ℍ`):
 
-| Probe | Chance | `1D` Householder (`M = 1`) | **`Alt (M = 1 → M = 64)`** (`130 KiB` state) |
-| :--- | :---: | :---: | :---: |
-| **MQAR-4 / 8 / 16 / 24** (`L = 64..160`) | `1.56%` | `26.1 / 17.5 / 12.5 / 9.2%` | **`98.5 / 99.95 / 100.0 / 100.0%`** |
-| **Selective Copy 16B** (`L = 256 → 1024` OOD) | `6.25%` | `22.19% / 20.24%` | **`99.93% / 99.90%`** |
-| **`S₅` Permutations** (`32 → 96` OOD) | `0.83%` | `4.81% / 1.71%` | **`100.0% / 100.0%`** |
-| **Dyck-3 Nested Brackets** (`L = 128 → 512` OOD) | `33.3%` | **`99.41% / 98.23%`** | **`98.13% / 96.72%`** |
-| **Running Parity `Z₂`** (`L = 64 → 256` OOD) | `50.0%` | **`100.0% / 100.0%`** | **`100.0%`** ID |
+| Probe | Chance | `1D` `ℝ` (`M = 1`) | `Alt` `ℝ × ℝ` (`M = 64`) | **`Alt` `ℍ × ℍ` (`M = 64`)** |
+| :--- | :---: | :---: | :---: | :---: |
+| **MQAR-4 / 8 / 16 / 24** (`L = 64..160`) | `1.56%` | `26.1 / 17.5 / 12.5 / 9.2%` | **`98.5 / 99.95 / 100.0 / 100.0%`** | **`99.90 / 99.85 / 99.46 / 99.51%`** |
+| **Selective Copy 16B** (`L = 256 → 1024` OOD) | `6.25%` | `22.19% / 20.24%` | `99.93% / 99.90%` | **`100.00% / 100.00%`** |
+| **`S₅` Permutations** (`32 → 96` OOD) | `0.83%` | `4.81% / 1.71%` | **`100.0% / 100.0%`** | **`100.00% / 99.98%`** |
+| **Dyck-3 Nested Brackets** (`L = 128 → 512` OOD) | `33.3%` | `99.41% / 98.23%` | `98.13% / 96.72%` | **`99.39% / 97.62%`** |
+| **Running Parity `Z₂`** (`L = 64 → 256` OOD) | `50.0%` | **`100.0% / 100.0%`** | `100.0%` ID | **`100.00% / 100.00%`** |
 
 ### B. Controlled `25,000`-Step `ℍ × ℍ` + Resolvent Muon Ablation (`102.4 MB`, `D = 512, L = 4`)
 Exact matched chronological stream (`B = 1`, `4,096 B/step`, `0` warmup, `0` grad clip). All metrics in **bits-per-byte (BPB, lower is better)**:
