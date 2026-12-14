@@ -2970,3 +2970,166 @@ export fn dendritic_1d_add_du_bf16(
     const ug_idx = @as(usize, t) * 2 * @as(usize, D) + @as(usize, d);
     inout_dUG_bf16[ug_idx] = f32ToBf16Bits(bf16BitsToF32(inout_dUG_bf16[ug_idx]) + dU_dend[idx]);
 }
+
+// ============================================================================
+// 14. Resolvent Muon Optimizer Kernels (Nesterov + 5-step Quintic Newton-Schulz)
+//     Orthogonalizes all [D, D] weight updates via BF16 Tensor Cores (FP32 acc).
+// ============================================================================
+var sm_muon_sq: [8]f32 addrspace(.shared) = undefined;
+
+export fn muon_nesterov_sq(
+    grad_f32: [*]addrspace(.global) f32,
+    m_f32: [*]addrspace(.global) f32,
+    scale_and_norm_f32: [*]addrspace(.global) const f32,
+    out_X_f32: [*]addrspace(.global) f32,
+    out_part_sq: [*]addrspace(.global) f32,
+    mat_elems: u32,
+    beta1: f32,
+) callconv(.nvptx_kernel) void {
+    const mat = ctaidX();
+    const blk = ctaidY();
+    const tid = tidX();
+    const warp = tid >> 5;
+    const lane = tid & 31;
+    const s = scale_and_norm_f32[0];
+    const base: usize = @as(usize, mat) * @as(usize, mat_elems);
+    const stride: u32 = 16 * 256;
+    var i: u32 = blk * 256 + tid;
+    var acc: f32 = 0.0;
+    while (i < mat_elems) : (i += stride) {
+        const idx = base + @as(usize, i);
+        const g = grad_f32[idx] * s;
+        grad_f32[idx] = 0.0;
+        const m_new = fmaF32(beta1, m_f32[idx], (1.0 - beta1) * g);
+        m_f32[idx] = m_new;
+        const b = fmaF32(beta1, m_new, g);
+        out_X_f32[idx] = b;
+        acc = fmaF32(b, b, acc);
+    }
+    const ws = warpSumF32(acc);
+    if (lane == 0) sm_muon_sq[warp] = ws;
+    barSync();
+    if (tid == 0) {
+        var tot: f32 = 0.0;
+        inline for (0..8) |w| tot += sm_muon_sq[w];
+        out_part_sq[@as(usize, mat) * 16 + @as(usize, blk)] = tot;
+    }
+}
+
+export fn muon_norm_to_bf16(
+    X_f32: [*]addrspace(.global) const f32,
+    part_sq: [*]addrspace(.global) const f32,
+    out_X_bf16: [*]addrspace(.global) u16,
+    mat_elems: u32,
+) callconv(.nvptx_kernel) void {
+    const mat = ctaidX();
+    const blk = ctaidY();
+    const tid = tidX();
+    var tot: f32 = 0.0;
+    const pbase: usize = @as(usize, mat) * 16;
+    inline for (0..16) |k| tot += part_sq[pbase + k];
+    const inv_n = rsqrtExactF32(tot + 1.0e-14);
+    const base: usize = @as(usize, mat) * @as(usize, mat_elems);
+    const stride: u32 = 16 * 256;
+    var i: u32 = blk * 256 + tid;
+    while (i < mat_elems) : (i += stride) {
+        const idx = base + @as(usize, i);
+        out_X_bf16[idx] = f32ToBf16Bits(X_f32[idx] * inv_n);
+    }
+}
+
+export fn muon_ns_combine(
+    A_f32: [*]addrspace(.global) const f32,
+    A2_f32: [*]addrspace(.global) const f32,
+    out_B_bf16: [*]addrspace(.global) u16,
+    n_elems: u32,
+) callconv(.nvptx_kernel) void {
+    const idx = ctaidX() * 256 + tidX();
+    if (idx >= n_elems) return;
+    const val = fmaF32(-4.7750, A_f32[idx], 2.0315 * A2_f32[idx]);
+    out_B_bf16[idx] = f32ToBf16Bits(val);
+}
+
+export fn muon_ns_step_bf16(
+    X_bf16: [*]addrspace(.global) u16,
+    XB_f32: [*]addrspace(.global) const f32,
+    n_elems: u32,
+) callconv(.nvptx_kernel) void {
+    const idx = ctaidX() * 256 + tidX();
+    if (idx >= n_elems) return;
+    const x = bf16BitsToF32(X_bf16[idx]);
+    X_bf16[idx] = f32ToBf16Bits(fmaF32(3.4445, x, XB_f32[idx]));
+}
+
+export fn muon_apply_update(
+    W_f32: [*]addrspace(.global) f32,
+    W_bf16: [*]addrspace(.global) u16,
+    X_bf16: [*]addrspace(.global) const u16,
+    n_elems: u32,
+    lr_muon: f32,
+    lr_wd: f32,
+) callconv(.nvptx_kernel) void {
+    const idx = ctaidX() * 256 + tidX();
+    if (idx >= n_elems) return;
+    var w = W_f32[idx];
+    w = fmaF32(-lr_wd, w, w);
+    w = fmaF32(-lr_muon, bf16BitsToF32(X_bf16[idx]), w);
+    W_f32[idx] = w;
+    W_bf16[idx] = f32ToBf16Bits(w);
+}
+
+export fn muon_radam_emb_bias(
+    W_f32: [*]addrspace(.global) f32,
+    W_bf16: [*]addrspace(.global) u16,
+    grad_f32: [*]addrspace(.global) f32,
+    m_f32: [*]addrspace(.global) f32,
+    r_state: [*]addrspace(.global) const f32,
+    c_state: [*]addrspace(.global) const f32,
+    inv_mean_c: [*]addrspace(.global) const f32,
+    vb_state: [*]addrspace(.global) f32,
+    scale_and_norm_f32: [*]addrspace(.global) const f32,
+    n_emb: u32,
+    n_decay: u32,
+    n_bias: u32,
+    log2_D: u32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    sigma0_sq: f32,
+    wd: f32,
+) callconv(.nvptx_kernel) void {
+    const tid_g = ctaidX() * 256 + tidX();
+    if (tid_g >= n_emb + n_bias) return;
+    const s = scale_and_norm_f32[0];
+    if (tid_g < n_emb) {
+        const idx = tid_g;
+        const g = grad_f32[idx] * s;
+        grad_f32[idx] = 0.0;
+        const m_new = fmaF32(beta1, m_f32[idx], (1.0 - beta1) * g);
+        m_f32[idx] = m_new;
+        const sh: u5 = @intCast(log2_D);
+        const d_mask: u32 = (@as(u32, 1) << sh) - 1;
+        const row = idx >> sh;
+        const j = idx & d_mask;
+        const v = r_state[row] * (c_state[j] * inv_mean_c[0]);
+        const step = m_new * rsqrtExactF32(fmaF32(m_new, m_new, v + sigma0_sq));
+        var w = W_f32[idx];
+        w = fmaF32(-lr * wd, w, w);
+        w = fmaF32(-lr, step, w);
+        W_f32[idx] = w;
+        W_bf16[idx] = f32ToBf16Bits(w);
+    } else {
+        const b = tid_g - n_emb;
+        const idx = n_decay + b;
+        const g = grad_f32[idx] * s;
+        grad_f32[idx] = 0.0;
+        const m_new = fmaF32(beta1, m_f32[idx], (1.0 - beta1) * g);
+        m_f32[idx] = m_new;
+        const v = fmaF32(beta2, vb_state[b], (1.0 - beta2) * (g * g));
+        vb_state[b] = v;
+        const step = m_new * rsqrtExactF32(fmaF32(m_new, m_new, v + sigma0_sq));
+        var w = W_f32[idx];
+        w = fmaF32(-lr, step, w);
+        W_f32[idx] = w;
+    }
+}

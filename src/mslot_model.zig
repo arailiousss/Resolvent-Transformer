@@ -69,6 +69,12 @@ pub const MslotKernels = struct {
     dendritic_1d_fwd: cu.CUfunction = null,
     dendritic_1d_bwd_dy: cu.CUfunction = null,
     dendritic_1d_add_du_bf16: cu.CUfunction = null,
+    muon_nesterov_sq: cu.CUfunction = null,
+    muon_norm_to_bf16: cu.CUfunction = null,
+    muon_ns_combine: cu.CUfunction = null,
+    muon_ns_step_bf16: cu.CUfunction = null,
+    muon_apply_update: cu.CUfunction = null,
+    muon_radam_emb_bias: cu.CUfunction = null,
 
     pub fn init() MslotKernels {
         var self = MslotKernels{};
@@ -119,6 +125,12 @@ pub const MslotKernels = struct {
         cu.checkCu(cu.cuModuleGetFunction(&self.dendritic_1d_fwd, self.pk_cmod, "dendritic_1d_fwd"), "get dendritic_1d_fwd");
         cu.checkCu(cu.cuModuleGetFunction(&self.dendritic_1d_bwd_dy, self.pk_cmod, "dendritic_1d_bwd_dy"), "get dendritic_1d_bwd_dy");
         cu.checkCu(cu.cuModuleGetFunction(&self.dendritic_1d_add_du_bf16, self.pk_cmod, "dendritic_1d_add_du_bf16"), "get dendritic_1d_add_du_bf16");
+        cu.checkCu(cu.cuModuleGetFunction(&self.muon_nesterov_sq, self.pk_cmod, "muon_nesterov_sq"), "get muon_nest");
+        cu.checkCu(cu.cuModuleGetFunction(&self.muon_norm_to_bf16, self.pk_cmod, "muon_norm_to_bf16"), "get muon_norm");
+        cu.checkCu(cu.cuModuleGetFunction(&self.muon_ns_combine, self.pk_cmod, "muon_ns_combine"), "get muon_comb");
+        cu.checkCu(cu.cuModuleGetFunction(&self.muon_ns_step_bf16, self.pk_cmod, "muon_ns_step_bf16"), "get muon_step");
+        cu.checkCu(cu.cuModuleGetFunction(&self.muon_apply_update, self.pk_cmod, "muon_apply_update"), "get muon_apply");
+        cu.checkCu(cu.cuModuleGetFunction(&self.muon_radam_emb_bias, self.pk_cmod, "muon_radam_emb_bias"), "get muon_emb");
         return self;
     }
 };
@@ -459,7 +471,7 @@ pub const MslotModel = struct {
     pub fn initWithOptAndPk(eng: *mg.GpuEngineV6, gpa: std.mem.Allocator, D: u32, L: u32, M: u32, seed: u64, opt_kind: mg.OptKind, pk_layer: ?u32) !MslotModel {
         const lay = MslotLayout.computeWithPk(D, L, M, pk_layer);
         const mk = MslotKernels.init();
-        const v_len: usize = if (opt_kind == .resolvent_adam) lay.resolventAdamState().n_floats else lay.n_total;
+        const v_len: usize = if (opt_kind == .resolvent_adam or opt_kind == .muon) lay.resolventAdamState().n_floats else lay.n_total;
 
         const d_W_bf16 = eng.perm_arena.alloc(lay.n_decay * @sizeOf(u16));
         const pk_state_elems: usize = if (pk_layer != null) @as(usize, D) * @as(usize, D) * @as(usize, D) else 0;
@@ -2191,7 +2203,7 @@ pub const MslotModel = struct {
         }
 
         self.opt_step += 1;
-        const can_graph = (self.opt_kind == .resolvent_adam) and (self.opt_step >= 2) and (c_u32 >= C_CHUNK) and ((c_u32 % C_CHUNK) == 0);
+        const can_graph = (self.opt_kind == .resolvent_adam or self.opt_kind == .muon) and (self.opt_step >= 2) and (c_u32 >= C_CHUNK) and ((c_u32 % C_CHUNK) == 0);
         if (can_graph) {
             if (self.graph_exec == null or self.graph_c != c_u32 or self.graph_lr != lr or self.graph_wd != wd or self.graph_clip != max_grad_norm) {
                 if (self.graph_exec != null) {
@@ -2223,7 +2235,11 @@ pub const MslotModel = struct {
                     var args = [_]*anyopaque{ @ptrCast(&psq), @ptrCast(&pls), @ptrCast(&psn), @ptrCast(&pnb), @ptrCast(&plt), @ptrCast(&pinv), @ptrCast(&pmgn) };
                     cu.checkCu(cu.cuLaunchKernel(eng.k.finalize_grad_clip, 1, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "gclip");
                 }
-                self.enqueueResolventAdamUpdate(eng, lr, beta1, beta2, eps, wd);
+                if (self.opt_kind == .muon) {
+                    self.enqueueResolventMuonUpdate(eng, lr, beta1, beta2, eps, wd);
+                } else {
+                    self.enqueueResolventAdamUpdate(eng, lr, beta1, beta2, eps, wd);
+                }
                 var g: cu.CUgraph = null;
                 cu.checkCu(cu.cuStreamEndCapture(eng.stream, &g), "graph_cap_end");
                 cu.checkCu(cu.cuGraphInstantiateWithFlags(&self.graph_exec, g, 0), "graph_inst");
@@ -2260,7 +2276,9 @@ pub const MslotModel = struct {
                 var args = [_]*anyopaque{ @ptrCast(&psq), @ptrCast(&pls), @ptrCast(&psn), @ptrCast(&pnb), @ptrCast(&plt), @ptrCast(&pinv), @ptrCast(&pmgn) };
                 cu.checkCu(cu.cuLaunchKernel(eng.k.finalize_grad_clip, 1, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "gclip");
             }
-            if (self.opt_kind == .resolvent_adam) {
+            if (self.opt_kind == .muon) {
+                self.enqueueResolventMuonUpdate(eng, lr, beta1, beta2, eps, wd);
+            } else if (self.opt_kind == .resolvent_adam) {
                 self.enqueueResolventAdamUpdate(eng, lr, beta1, beta2, eps, wd);
             } else {
                 const sf: f64 = @floatFromInt(self.opt_step);
@@ -2293,6 +2311,171 @@ pub const MslotModel = struct {
             return .{ .step_bpb = telem[2], .ema_bpb = telem[3], .grad_norm = telem[1] };
         }
         return .{ .step_bpb = 0.0, .ema_bpb = 0.0, .grad_norm = 0.0 };
+    }
+
+    fn enqueueResolventMuonUpdate(self: *MslotModel, eng: *mg.GpuEngineV6, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) void {
+        const st = self.layout.resolventAdamState();
+        const D: u32 = self.layout.D;
+        const d_usz: usize = D;
+        const inv_D: f32 = 1.0 / @as(f32, @floatFromInt(D));
+        const sigma0_sq: f32 = eps * eps;
+        const n_emb: u32 = 256 * D;
+        const n_dec: u32 = @intCast(self.layout.n_decay);
+        const n_bias: u32 = @intCast(self.layout.n_total - self.layout.n_decay);
+        const n_mat_muon: u32 = @intCast(st.n_mat - 1);
+        const mat_elems: u32 = D * D;
+        const tot_mat_elems: u32 = n_mat_muon * mat_elems;
+        const fsz: u64 = @sizeOf(f32);
+        const d_r = self.d_v_f32 + @as(u64, st.off_r) * fsz;
+        const d_c = self.d_v_f32 + @as(u64, st.off_c) * fsz;
+        const d_im = self.d_v_f32 + @as(u64, st.off_im) * fsz;
+        const d_vb = self.d_v_f32 + @as(u64, st.off_vb) * fsz;
+
+        // 1. Resolvent Adam on Embedding E[256, D] and biases b_g[L, D]
+        {
+            var p_g = self.d_grad_f32;
+            var p_sn = self.d_scale_norm;
+            var p_r = d_r;
+            var p_nr: u32 = 256;
+            var p_d = D;
+            var p_id = inv_D;
+            var p_b2 = beta2;
+            var args = [_]*anyopaque{ @ptrCast(&p_g), @ptrCast(&p_sn), @ptrCast(&p_r), @ptrCast(&p_nr), @ptrCast(&p_d), @ptrCast(&p_id), @ptrCast(&p_b2) };
+            cu.checkCu(cu.cuLaunchKernel(eng.k.radam_row_stats, 64, 1, 1, 128, 1, 1, 0, eng.stream, &args, null), "muon_emb_r");
+        }
+        {
+            var p_g = self.d_grad_f32;
+            var p_sn = self.d_scale_norm;
+            var p_c = d_c;
+            var p_d = D;
+            var p_id = inv_D;
+            var p_b2 = beta2;
+            var args = [_]*anyopaque{ @ptrCast(&p_g), @ptrCast(&p_sn), @ptrCast(&p_c), @ptrCast(&p_d), @ptrCast(&p_id), @ptrCast(&p_b2) };
+            cu.checkCu(cu.cuLaunchKernel(eng.k.radam_col_stats, 1, D / 32, 1, 256, 1, 1, 0, eng.stream, &args, null), "muon_emb_c");
+        }
+        {
+            var p_c = d_c;
+            var p_im = d_im;
+            var p_d = D;
+            var p_id = inv_D;
+            var p_s0 = sigma0_sq;
+            var args = [_]*anyopaque{ @ptrCast(&p_c), @ptrCast(&p_im), @ptrCast(&p_d), @ptrCast(&p_id), @ptrCast(&p_s0) };
+            cu.checkCu(cu.cuLaunchKernel(eng.k.radam_col_mean, 1, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "muon_emb_cm");
+        }
+        {
+            var p_wf = self.d_W_f32;
+            var p_wb = self.d_W_bf16;
+            var p_g = self.d_grad_f32;
+            var p_m = self.d_m_f32;
+            var p_r = d_r;
+            var p_c = d_c;
+            var p_im = d_im;
+            var p_vb = d_vb;
+            var p_sn = self.d_scale_norm;
+            var p_ne = n_emb;
+            var p_nd = n_dec;
+            var p_nb = n_bias;
+            var p_l2d: u32 = @ctz(D);
+            var p_lr = lr;
+            var p_b1 = beta1;
+            var p_b2 = beta2;
+            var p_s0 = sigma0_sq;
+            var p_wd = wd;
+            var args = [_]*anyopaque{
+                @ptrCast(&p_wf), @ptrCast(&p_wb), @ptrCast(&p_g), @ptrCast(&p_m),
+                @ptrCast(&p_r), @ptrCast(&p_c), @ptrCast(&p_im), @ptrCast(&p_vb), @ptrCast(&p_sn),
+                @ptrCast(&p_ne), @ptrCast(&p_nd), @ptrCast(&p_nb), @ptrCast(&p_l2d),
+                @ptrCast(&p_lr), @ptrCast(&p_b1), @ptrCast(&p_b2), @ptrCast(&p_s0), @ptrCast(&p_wd),
+            };
+            cu.checkCu(cu.cuLaunchKernel(self.mk.muon_radam_emb_bias, (n_emb + n_bias + 255) / 256, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "muon_emb_upd");
+        }
+
+        // 2. Muon (Nesterov + 5-step Quintic Newton-Schulz in BF16 Tensor Cores) on all [D, D] matrices
+        const mark = eng.work_arena.mark();
+        defer eng.work_arena.resetTo(mark);
+        const tot_u: usize = tot_mat_elems;
+        const d_X_f32 = eng.work_arena.alloc(tot_u * @sizeOf(f32));
+        const d_A_f32 = eng.work_arena.alloc(tot_u * @sizeOf(f32));
+        const d_A2_f32 = eng.work_arena.alloc(tot_u * @sizeOf(f32));
+        const d_X_bf16 = eng.work_arena.alloc(tot_u * @sizeOf(u16));
+        const d_A_bf16 = eng.work_arena.alloc(tot_u * @sizeOf(u16));
+        const d_B_bf16 = eng.work_arena.alloc(tot_u * @sizeOf(u16));
+        const d_psq = eng.work_arena.alloc(@as(usize, n_mat_muon) * 16 * @sizeOf(f32));
+
+        const off_f32: u64 = @as(u64, n_emb) * @sizeOf(f32);
+        const off_bf16: u64 = @as(u64, n_emb) * @sizeOf(u16);
+        const d_g_mat = self.d_grad_f32 + off_f32;
+        const d_m_mat = self.d_m_f32 + off_f32;
+        const d_wf_mat = self.d_W_f32 + off_f32;
+        const d_wb_mat = self.d_W_bf16 + off_bf16;
+        const mu_beta: f32 = 0.95;
+        {
+            var pg = d_g_mat;
+            var pm = d_m_mat;
+            var psn = self.d_scale_norm;
+            var px = d_X_f32;
+            var ppsq = d_psq;
+            var pme = mat_elems;
+            var pb = mu_beta;
+            var args = [_]*anyopaque{ @ptrCast(&pg), @ptrCast(&pm), @ptrCast(&psn), @ptrCast(&px), @ptrCast(&ppsq), @ptrCast(&pme), @ptrCast(&pb) };
+            cu.checkCu(cu.cuLaunchKernel(self.mk.muon_nesterov_sq, n_mat_muon, 16, 1, 256, 1, 1, 0, eng.stream, &args, null), "muon_nest");
+        }
+        {
+            var px = d_X_f32;
+            var ppsq = d_psq;
+            var pxb = d_X_bf16;
+            var pme = mat_elems;
+            var args = [_]*anyopaque{ @ptrCast(&px), @ptrCast(&ppsq), @ptrCast(&pxb), @ptrCast(&pme) };
+            cu.checkCu(cu.cuLaunchKernel(self.mk.muon_norm_to_bf16, n_mat_muon, 16, 1, 256, 1, 1, 0, eng.stream, &args, null), "muon_norm");
+        }
+
+        const st_mat: usize = d_usz * d_usz;
+        const blks_tot: u32 = (tot_mat_elems + 255) / 256;
+        for (0..5) |_| {
+            // A = X^T @ X
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_T, cu.CUBLAS_OP_N, D, D, D, 1.0, d_X_bf16, cu.CUDA_R_16BF, st_mat, d_X_bf16, cu.CUDA_R_16BF, st_mat, 0.0, d_A_f32, cu.CUDA_R_32F, st_mat, n_mat_muon);
+            {
+                var psrc = d_A_f32;
+                var pdst = d_A_bf16;
+                var pn = tot_mat_elems;
+                var args = [_]*anyopaque{ @ptrCast(&psrc), @ptrCast(&pdst), @ptrCast(&pn) };
+                cu.checkCu(cu.cuLaunchKernel(eng.k.f32_to_bf16, blks_tot, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "muon_a2bf16");
+            }
+            // A2 = A @ A
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, D, D, D, 1.0, d_A_bf16, cu.CUDA_R_16BF, st_mat, d_A_bf16, cu.CUDA_R_16BF, st_mat, 0.0, d_A2_f32, cu.CUDA_R_32F, st_mat, n_mat_muon);
+            // B = bf16(-4.7750 * A + 2.0315 * A2)
+            {
+                var pa = d_A_f32;
+                var pa2 = d_A2_f32;
+                var pb = d_B_bf16;
+                var pn = tot_mat_elems;
+                var args = [_]*anyopaque{ @ptrCast(&pa), @ptrCast(&pa2), @ptrCast(&pb), @ptrCast(&pn) };
+                cu.checkCu(cu.cuLaunchKernel(self.mk.muon_ns_combine, blks_tot, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "muon_comb");
+            }
+            // XB = X @ B (into d_X_f32)
+            cu.gemmStridedBatchedRowMajor(eng.blas, cu.CUBLAS_OP_N, cu.CUBLAS_OP_N, D, D, D, 1.0, d_X_bf16, cu.CUDA_R_16BF, st_mat, d_B_bf16, cu.CUDA_R_16BF, st_mat, 0.0, d_X_f32, cu.CUDA_R_32F, st_mat, n_mat_muon);
+            // X = bf16(3.4445 * X + XB)
+            {
+                var px = d_X_bf16;
+                var pxb = d_X_f32;
+                var pn = tot_mat_elems;
+                var args = [_]*anyopaque{ @ptrCast(&px), @ptrCast(&pxb), @ptrCast(&pn) };
+                cu.checkCu(cu.cuLaunchKernel(self.mk.muon_ns_step_bf16, blks_tot, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "muon_step");
+            }
+        }
+        // Moonlight dimension-invariant RMS match: lr_muon = 0.2 * sqrt(D) * lr
+        const lr_muon: f32 = 0.2 * @sqrt(@as(f32, @floatFromInt(D))) * lr;
+        const lr_wd: f32 = lr * wd;
+        {
+            var pwf = d_wf_mat;
+            var pwb = d_wb_mat;
+            var px = d_X_bf16;
+            var pn = tot_mat_elems;
+            var plrm = lr_muon;
+            var plrw = lr_wd;
+            var args = [_]*anyopaque{ @ptrCast(&pwf), @ptrCast(&pwb), @ptrCast(&px), @ptrCast(&pn), @ptrCast(&plrm), @ptrCast(&plrw) };
+            cu.checkCu(cu.cuLaunchKernel(self.mk.muon_apply_update, blks_tot, 1, 1, 256, 1, 1, 0, eng.stream, &args, null), "muon_apply");
+        }
     }
 
     fn enqueueResolventAdamUpdate(self: *MslotModel, eng: *const mg.GpuEngineV6, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) void {

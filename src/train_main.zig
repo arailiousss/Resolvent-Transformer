@@ -1152,6 +1152,8 @@ pub fn main(init: std.process.Init) !void {
                 opt_kind = .adamw;
             } else if (std.mem.eql(u8, name, "resolvent-adam") or std.mem.eql(u8, name, "resolvent_adam")) {
                 opt_kind = .resolvent_adam;
+            } else if (std.mem.eql(u8, name, "muon") or std.mem.eql(u8, name, "resolvent-muon") or std.mem.eql(u8, name, "resolvent_muon")) {
+                opt_kind = .muon;
             } else {
                 return error.UnknownOptimizer;
             }
@@ -1206,7 +1208,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (D < 64 or (D % 64) != 0) return error.DimMustBeMultipleOf64;
     // Resolvent Adam is clock-free and threshold-free: no LR warmup, unconditional unit-norm gradient (-1.0) unless overridden.
-    if (opt_kind == .resolvent_adam) {
+    if (opt_kind == .resolvent_adam or opt_kind == .muon) {
         if (!warmup_set) warmup_steps = 0;
         if (!grad_clip_set) grad_clip = -1.0;
     }
@@ -1220,7 +1222,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (alt_m > 0) {
         const m_lay = mslot.MslotLayout.computeWithPk(D, L, alt_m, pk_layer);
-        const bytes_per_param_m: usize = if (opt_kind == .resolvent_adam) 14 else 18;
+        const bytes_per_param_m: usize = if (opt_kind == .resolvent_adam or opt_kind == .muon) 14 else 18;
         const pk_st_bytes: usize = if (pk_layer != null) @as(usize, D) * @as(usize, D) * @as(usize, D) * 4 else 0;
         const perm_m = m_lay.n_total * bytes_per_param_m + m_lay.resolventAdamState().n_floats * 4 + @as(usize, L) * @as(usize, alt_m) * @as(usize, D) * 8 + pk_st_bytes + 64 * 1024 * 1024;
         const max_t_m: usize = @max(MAX_LAUNCH_TOKENS, @as(usize, 8192));

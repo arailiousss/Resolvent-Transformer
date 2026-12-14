@@ -668,7 +668,7 @@ pub const GpuEngineV6 = struct {
     }
 };
 
-pub const OptKind = enum { adamw, resolvent_adam };
+pub const OptKind = enum { adamw, resolvent_adam, muon };
 
 pub const GpuModelV6 = struct {
     layout: ParamLayout,
