@@ -16,6 +16,9 @@ inline fn ctaidX() u32 {
 inline fn ctaidY() u32 {
     return asm ("mov.u32 %[ret], %ctaid.y;" : [ret] "=r" (-> u32));
 }
+inline fn ctaidZ() u32 {
+    return asm ("mov.u32 %[ret], %ctaid.z;" : [ret] "=r" (-> u32));
+}
 inline fn barSync() void {
     asm volatile ("bar.sync 0;");
 }
@@ -719,4 +722,370 @@ export fn depth_res_bwd(
         }
         out_dw_tok[@as(usize, t) * d_usz + d] = dw_acc;
     }
+}
+
+// ============================================================================
+// 8. Complex Cayley 1D Resolvent (`mu = (1 - g^2 - i*w) / (1 + g^2 + i*w)`)
+//    Covers the ENTIRE closed complex unit disk {|mu| <= 1} with 0 exp/sin/cos,
+//    0 extra params (`u[D], g[D/2], w[D/2] = 2*D`), 0 extra state VRAM!
+//    128-token parallel associative complex scan (`n_tc = ceil(C / 128)`).
+// ============================================================================
+const C1D_CH: u32 = 128;
+
+inline fn complexCayleyMu(g: f32, w: f32) struct { mr: f32, mi: f32, inv: f32, p: f32 } {
+    const g2 = g * g;
+    const p = 1.0 + g2;
+    const inv = rcpExactF32(fmaF32(p, p, w * w));
+    const mr = (1.0 - g2 * g2 - w * w) * inv;
+    const mi = (-2.0 * w) * inv;
+    return .{ .mr = mr, .mi = mi, .inv = inv, .p = p };
+}
+
+export fn complex_1d_fwd_pass1(
+    UG_f32: [*]addrspace(.global) const f32,
+    bg_f32: [*]addrspace(.global) const f32,
+    cA: [*]addrspace(.global) f32,
+    cB: [*]addrspace(.global) f32,
+    C: u32,
+    D: u32,
+    n_tc: u32,
+) callconv(.nvptx_kernel) void {
+    const half_d = D >> 1;
+    const k = ctaidX() * 64 + tidX();
+    if (k >= half_d) return;
+    const b = ctaidY();
+    const tc = ctaidZ();
+    const t_start = tc * C1D_CH;
+    if (t_start >= C) return;
+    const t_end = if (t_start + C1D_CH < C) t_start + C1D_CH else C;
+
+    const d_usz: usize = D;
+    const t0_b: usize = @as(usize, b) * @as(usize, C);
+    const bg_g = bg_f32[k];
+    const bg_w = bg_f32[half_d + k];
+
+    var ar: f32 = 1.0;
+    var ai: f32 = 0.0;
+    var br: f32 = 0.0;
+    var bi: f32 = 0.0;
+
+    var t_loc: u32 = t_start;
+    while (t_loc < t_end) : (t_loc += 1) {
+        const ug = (t0_b + t_loc) * 2 * d_usz;
+        const ur = UG_f32[ug + 2 * k];
+        const ui = UG_f32[ug + 2 * k + 1];
+        const g = UG_f32[ug + d_usz + k] + bg_g;
+        const w = UG_f32[ug + d_usz + half_d + k] + bg_w;
+        const m = complexCayleyMu(g, w);
+        const cr = fmaF32(1.0 - m.mr, ur, m.mi * ui);
+        const ci = fmaF32(1.0 - m.mr, ui, -m.mi * ur);
+        const nar = fmaF32(m.mr, ar, -m.mi * ai);
+        const nai = fmaF32(m.mr, ai, m.mi * ar);
+        const nbr = fmaF32(m.mr, br, fmaF32(-m.mi, bi, cr));
+        const nbi = fmaF32(m.mr, bi, fmaF32(m.mi, br, ci));
+        ar = nar;
+        ai = nai;
+        br = nbr;
+        bi = nbi;
+    }
+    const c_off = (@as(usize, b) * @as(usize, n_tc) + @as(usize, tc)) * d_usz + 2 * @as(usize, k);
+    cA[c_off] = ar;
+    cA[c_off + 1] = ai;
+    cB[c_off] = br;
+    cB[c_off + 1] = bi;
+}
+
+export fn complex_1d_fwd_interchunk(
+    cA: [*]addrspace(.global) const f32,
+    cB: [*]addrspace(.global) const f32,
+    h_state: [*]addrspace(.global) f32,
+    cIn: [*]addrspace(.global) f32,
+    D: u32,
+    n_tc: u32,
+) callconv(.nvptx_kernel) void {
+    const half_d = D >> 1;
+    const k = ctaidX() * 64 + tidX();
+    if (k >= half_d) return;
+    const b = ctaidY();
+    const d_usz: usize = D;
+    const h_off = @as(usize, b) * d_usz + 2 * @as(usize, k);
+    var hr = h_state[h_off];
+    var hi = h_state[h_off + 1];
+    var tc: u32 = 0;
+    while (tc < n_tc) : (tc += 1) {
+        const c_off = (@as(usize, b) * @as(usize, n_tc) + @as(usize, tc)) * d_usz + 2 * @as(usize, k);
+        cIn[c_off] = hr;
+        cIn[c_off + 1] = hi;
+        const ar = cA[c_off];
+        const ai = cA[c_off + 1];
+        const nhr = fmaF32(ar, hr, fmaF32(-ai, hi, cB[c_off]));
+        const nhi = fmaF32(ar, hi, fmaF32(ai, hr, cB[c_off + 1]));
+        hr = nhr;
+        hi = nhi;
+    }
+    h_state[h_off] = hr;
+    h_state[h_off + 1] = hi;
+}
+
+export fn complex_1d_fwd_emit(
+    UG_f32: [*]addrspace(.global) const f32,
+    bg_f32: [*]addrspace(.global) const f32,
+    cIn: [*]addrspace(.global) const f32,
+    h_state: [*]addrspace(.global) f32,
+    out_H_f32: [*]addrspace(.global) f32,
+    out_Y_bf16: [*]addrspace(.global) u16,
+    C: u32,
+    D: u32,
+    n_tc: u32,
+) callconv(.nvptx_kernel) void {
+    const half_d = D >> 1;
+    const k = ctaidX() * 64 + tidX();
+    if (k >= half_d) return;
+    const b = ctaidY();
+    const tc = ctaidZ();
+    const t_start = tc * C1D_CH;
+    if (t_start >= C) return;
+    const t_end = if (t_start + C1D_CH < C) t_start + C1D_CH else C;
+
+    const d_usz: usize = D;
+    const t0_b: usize = @as(usize, b) * @as(usize, C);
+    const bg_g = bg_f32[k];
+    const bg_w = bg_f32[half_d + k];
+
+    const h_off = @as(usize, b) * d_usz + 2 * @as(usize, k);
+    var hr: f32 = undefined;
+    var hi: f32 = undefined;
+    if (n_tc > 1) {
+        const c_off = (@as(usize, b) * @as(usize, n_tc) + @as(usize, tc)) * d_usz + 2 * @as(usize, k);
+        hr = cIn[c_off];
+        hi = cIn[c_off + 1];
+    } else {
+        hr = h_state[h_off];
+        hi = h_state[h_off + 1];
+    }
+
+    var t_loc: u32 = t_start;
+    while (t_loc < t_end) : (t_loc += 1) {
+        const t = t0_b + t_loc;
+        const ug = t * 2 * d_usz;
+        const ur = UG_f32[ug + 2 * k];
+        const ui = UG_f32[ug + 2 * k + 1];
+        const g = UG_f32[ug + d_usz + k] + bg_g;
+        const w = UG_f32[ug + d_usz + half_d + k] + bg_w;
+        const m = complexCayleyMu(g, w);
+        const dr = hr - ur;
+        const di = hi - ui;
+        hr = fmaF32(m.mr, dr, fmaF32(-m.mi, di, ur));
+        hi = fmaF32(m.mr, di, fmaF32(m.mi, dr, ui));
+        const y_off = t * d_usz + 2 * @as(usize, k);
+        out_H_f32[y_off] = hr;
+        out_H_f32[y_off + 1] = hi;
+        out_Y_bf16[y_off] = f32ToBf16Bits(hr);
+        out_Y_bf16[y_off + 1] = f32ToBf16Bits(hi);
+    }
+    if (n_tc == 1) {
+        h_state[h_off] = hr;
+        h_state[h_off + 1] = hi;
+    }
+}
+
+export fn complex_1d_bwd_pass1(
+    UG_f32: [*]addrspace(.global) const f32,
+    bg_f32: [*]addrspace(.global) const f32,
+    dY_f32: [*]addrspace(.global) const f32,
+    cA: [*]addrspace(.global) f32,
+    cB: [*]addrspace(.global) f32,
+    C: u32,
+    D: u32,
+    n_tc: u32,
+) callconv(.nvptx_kernel) void {
+    const half_d = D >> 1;
+    const k = ctaidX() * 64 + tidX();
+    if (k >= half_d) return;
+    const b = ctaidY();
+    const tc = ctaidZ();
+    const t_start = tc * C1D_CH;
+    if (t_start >= C) return;
+    const t_end = if (t_start + C1D_CH < C) t_start + C1D_CH else C;
+
+    const d_usz: usize = D;
+    const t0_b: usize = @as(usize, b) * @as(usize, C);
+    const bg_g = bg_f32[k];
+    const bg_w = bg_f32[half_d + k];
+
+    var ar: f32 = 1.0;
+    var ai: f32 = 0.0;
+    var br: f32 = 0.0;
+    var bi: f32 = 0.0;
+
+    var t_loc: u32 = t_end;
+    while (t_loc > t_start) {
+        t_loc -= 1;
+        const t = t0_b + t_loc;
+        const ug = t * 2 * d_usz;
+        const g = UG_f32[ug + d_usz + k] + bg_g;
+        const w = UG_f32[ug + d_usz + half_d + k] + bg_w;
+        const m = complexCayleyMu(g, w);
+        // `conj(mu) = (mr, -mi)`
+        const cmr = m.mr;
+        const cmi = -m.mi;
+        const y_off = t * d_usz + 2 * @as(usize, k);
+        const sbr = br + dY_f32[y_off];
+        const sbi = bi + dY_f32[y_off + 1];
+        const nar = fmaF32(cmr, ar, -cmi * ai);
+        const nai = fmaF32(cmr, ai, cmi * ar);
+        const nbr = fmaF32(cmr, sbr, -cmi * sbi);
+        const nbi = fmaF32(cmr, sbi, cmi * sbr);
+        ar = nar;
+        ai = nai;
+        br = nbr;
+        bi = nbi;
+    }
+    const c_off = (@as(usize, b) * @as(usize, n_tc) + @as(usize, tc)) * d_usz + 2 * @as(usize, k);
+    cA[c_off] = ar;
+    cA[c_off + 1] = ai;
+    cB[c_off] = br;
+    cB[c_off + 1] = bi;
+}
+
+export fn complex_1d_bwd_interchunk(
+    cA: [*]addrspace(.global) const f32,
+    cB: [*]addrspace(.global) const f32,
+    cIn: [*]addrspace(.global) f32,
+    D: u32,
+    n_tc: u32,
+) callconv(.nvptx_kernel) void {
+    const half_d = D >> 1;
+    const k = ctaidX() * 64 + tidX();
+    if (k >= half_d) return;
+    const b = ctaidY();
+    const d_usz: usize = D;
+    var cr: f32 = 0.0;
+    var ci: f32 = 0.0;
+    var tc: u32 = n_tc;
+    while (tc > 0) {
+        tc -= 1;
+        const c_off = (@as(usize, b) * @as(usize, n_tc) + @as(usize, tc)) * d_usz + 2 * @as(usize, k);
+        cIn[c_off] = cr;
+        cIn[c_off + 1] = ci;
+        const ar = cA[c_off];
+        const ai = cA[c_off + 1];
+        const ncr = fmaF32(ar, cr, fmaF32(-ai, ci, cB[c_off]));
+        const nci = fmaF32(ar, ci, fmaF32(ai, cr, cB[c_off + 1]));
+        cr = ncr;
+        ci = nci;
+    }
+}
+
+export fn complex_1d_bwd_emit(
+    UG_f32: [*]addrspace(.global) const f32,
+    bg_f32: [*]addrspace(.global) const f32,
+    H_f32: [*]addrspace(.global) const f32,
+    h_init: [*]addrspace(.global) const f32,
+    dY_f32: [*]addrspace(.global) const f32,
+    cIn: [*]addrspace(.global) const f32,
+    out_dUG_bf16: [*]addrspace(.global) u16,
+    out_db_part: [*]addrspace(.global) f32,
+    C: u32,
+    D: u32,
+    n_tc: u32,
+) callconv(.nvptx_kernel) void {
+    const half_d = D >> 1;
+    const k = ctaidX() * 64 + tidX();
+    if (k >= half_d) return;
+    const b = ctaidY();
+    const tc = ctaidZ();
+    const t_start = tc * C1D_CH;
+    if (t_start >= C) return;
+    const t_end = if (t_start + C1D_CH < C) t_start + C1D_CH else C;
+
+    const d_usz: usize = D;
+    const t0_b: usize = @as(usize, b) * @as(usize, C);
+    const bg_g = bg_f32[k];
+    const bg_w = bg_f32[half_d + k];
+
+    var cr: f32 = 0.0;
+    var ci: f32 = 0.0;
+    if (n_tc > 1) {
+        const c_off = (@as(usize, b) * @as(usize, n_tc) + @as(usize, tc)) * d_usz + 2 * @as(usize, k);
+        cr = cIn[c_off];
+        ci = cIn[c_off + 1];
+    }
+
+    var sum_dg: f32 = 0.0;
+    var sum_dw: f32 = 0.0;
+    var t_loc: u32 = t_end;
+    while (t_loc > t_start) {
+        t_loc -= 1;
+        const t = t0_b + t_loc;
+        const ug = t * 2 * d_usz;
+        const ur = UG_f32[ug + 2 * k];
+        const ui = UG_f32[ug + 2 * k + 1];
+        const g = UG_f32[ug + d_usz + k] + bg_g;
+        const w = UG_f32[ug + d_usz + half_d + k] + bg_w;
+        const m = complexCayleyMu(g, w);
+
+        const y_off = t * d_usz + 2 * @as(usize, k);
+        const ghr = dY_f32[y_off] + cr;
+        const ghi = dY_f32[y_off + 1] + ci;
+        // `carry_prev = conj(mu) * gh`
+        const ncr = fmaF32(m.mr, ghr, m.mi * ghi);
+        const nci = fmaF32(m.mr, ghi, -m.mi * ghr);
+
+        out_dUG_bf16[ug + 2 * k] = f32ToBf16Bits(ghr - ncr);
+        out_dUG_bf16[ug + 2 * k + 1] = f32ToBf16Bits(ghi - nci);
+
+        var hpr: f32 = undefined;
+        var hpi: f32 = undefined;
+        if (t_loc > 0) {
+            const p_off = (t - 1) * d_usz + 2 * @as(usize, k);
+            hpr = H_f32[p_off];
+            hpi = H_f32[p_off + 1];
+        } else {
+            const hi_off = @as(usize, b) * d_usz + 2 * @as(usize, k);
+            hpr = h_init[hi_off];
+            hpi = h_init[hi_off + 1];
+        }
+        const dr = hpr - ur;
+        const di = hpi - ui;
+        const dmr = fmaF32(ghr, dr, ghi * di);
+        const dmi = fmaF32(ghi, dr, -ghr * di);
+
+        // Holomorphic Cauchy-Riemann chain rule: `dmu/dz = -2 / (p + i*w)^2`
+        const inv2 = m.inv * m.inv;
+        const j_re = -2.0 * (m.p * m.p - w * w) * inv2;
+        const j_im = 4.0 * m.p * w * inv2;
+        const dzr = fmaF32(dmr, j_re, dmi * j_im);
+        const dzi = fmaF32(dmr, -j_im, dmi * j_re);
+        const dg = 2.0 * g * dzr;
+        const dw = dzi;
+
+        out_dUG_bf16[ug + d_usz + k] = f32ToBf16Bits(dg);
+        out_dUG_bf16[ug + d_usz + half_d + k] = f32ToBf16Bits(dw);
+        sum_dg += dg;
+        sum_dw += dw;
+
+        cr = ncr;
+        ci = nci;
+    }
+    const p_base = (@as(usize, b) * @as(usize, n_tc) + @as(usize, tc)) * d_usz;
+    out_db_part[p_base + k] = sum_dg;
+    out_db_part[p_base + half_d + k] = sum_dw;
+}
+
+export fn complex_1d_reduce_dbg(
+    db_part: [*]addrspace(.global) const f32,
+    grad_bg: [*]addrspace(.global) f32,
+    D: u32,
+    total_chunks: u32,
+) callconv(.nvptx_kernel) void {
+    const d = ctaidX() * 256 + tidX();
+    if (d >= D) return;
+    const d_usz: usize = D;
+    var acc: f32 = 0.0;
+    var c: u32 = 0;
+    while (c < total_chunks) : (c += 1) {
+        acc += db_part[@as(usize, c) * d_usz + d];
+    }
+    grad_bg[d] += acc;
 }

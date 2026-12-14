@@ -1114,6 +1114,7 @@ pub fn main(init: std.process.Init) !void {
     var max_wall_secs: f64 = 0.0;
     var alt_m: u32 = 0;
     var pk_layer: ?u32 = null;
+    var complex_1d = false;
 
     var args_it = try init.minimal.args.iterateAllocator(gpa);
     defer args_it.deinit();
@@ -1183,6 +1184,8 @@ pub fn main(init: std.process.Init) !void {
             alt_m = try std.fmt.parseInt(u32, args_it.next() orelse return error.MissingArg, 10);
         } else if (std.mem.eql(u8, arg, "--pk-layer")) {
             pk_layer = try std.fmt.parseInt(u32, args_it.next() orelse return error.MissingArg, 10);
+        } else if (std.mem.eql(u8, arg, "--complex-1d")) {
+            complex_1d = true;
         } else {
             std.debug.print("Unknown argument: {s}\n", .{arg});
             return error.UnknownArg;
@@ -1220,6 +1223,7 @@ pub fn main(init: std.process.Init) !void {
         var eng_m = mg.GpuEngineV6.init(perm_m, work_m);
         defer eng_m.deinit();
         var mod_m = try mslot.MslotModel.initWithOptAndPk(&eng_m, gpa, D, L, alt_m, seed, opt_kind, pk_layer);
+        mod_m.complex_1d = complex_1d;
         const perm_mib_m = @as(f64, @floatFromInt(eng_m.perm_arena.offset)) / (1024.0 * 1024.0);
         const pinned_mib_m = @as(f64, @floatFromInt(eng_m.pinPersistentInL2())) / (1024.0 * 1024.0);
 
