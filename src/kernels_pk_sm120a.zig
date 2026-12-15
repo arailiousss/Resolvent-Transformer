@@ -3146,3 +3146,159 @@ export fn muon_radam_emb_bias(
         W_f32[idx] = w;
     }
 }
+
+// ============================================================================
+// Blackwell Native FP8 (E4M3) Per-Tensor Dynamic Quantization & Fused Transpose
+// ============================================================================
+
+inline fn bf16ToF32Bits(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+inline fn warpMaxF32(val: f32) f32 {
+    var v = val;
+    inline for (.{ 16, 8, 4, 2, 1 }) |m| {
+        const o = shflXorF32(v, m);
+        if (o > v) v = o;
+    }
+    return v;
+}
+
+inline fn f32PairToE4M3x2(lo: f32, hi: f32) u16 {
+    var out_u16: u16 = undefined;
+    asm volatile ("cvt.rn.satfinite.e4m3x2.f32 %[ret], %[hi], %[lo];"
+        : [ret] "=h" (out_u16)
+        : [hi] "f" (hi), [lo] "f" (lo),
+    );
+    return out_u16;
+}
+
+inline fn f32ToE4M3(v: f32) u8 {
+    return @truncate(f32PairToE4M3x2(v, 0.0));
+}
+
+inline fn f32PairToE5M2x2(lo: f32, hi: f32) u16 {
+    var out_u16: u16 = undefined;
+    asm volatile ("cvt.rn.satfinite.e5m2x2.f32 %[ret], %[hi], %[lo];"
+        : [ret] "=h" (out_u16)
+        : [hi] "f" (hi), [lo] "f" (lo),
+    );
+    return out_u16;
+}
+
+inline fn f32ToE5M2(v: f32) u8 {
+    return @truncate(f32PairToE5M2x2(v, 0.0));
+}
+
+
+// ============================================================================
+// Blackwell Native MXFP8 (VEC32_UE8M0) Single-Launch Quantize & Fused Transpose
+// ============================================================================
+
+inline fn computeUe8m0Scale(amax: f32, mode: u32) struct { e_byte: u8, inv_s: f32 } {
+    const inv_max: f32 = if (mode != 0) (1.0 / 57344.0) else (1.0 / 448.0);
+    const q = amax * inv_max;
+    const bits: u32 = @bitCast(q);
+    const exp_raw: u32 = (bits >> 23) & 0xFF;
+    const mant: u32 = bits & 0x7FFFFF;
+    var e: u32 = if (exp_raw == 0) 1 else (if (mant != 0) exp_raw + 1 else exp_raw);
+    if (e < 1) e = 1;
+    if (e > 254) e = 254;
+    const inv_bits: u32 = (254 - e) << 23;
+    return .{ .e_byte = @truncate(e), .inv_s = @bitCast(inv_bits) };
+}
+
+inline fn swizzleUe8m0Offset(r: u32, bk: u32, n_tk: u32) u32 {
+    const tr = r >> 7;
+    const r_in = r & 127;
+    const g = r_in >> 5;
+    const r32 = r_in & 31;
+    const tk = bk >> 2;
+    const k_in = bk & 3;
+    return (tr * n_tk + tk) * 512 + r32 * 16 + g * 4 + k_in;
+}
+
+/// Single-launch MXFP8 (`VEC32_UE8M0`) quantization: `src[rows, cols] (BF16) -> dst[rows, cols] (FP8)` + swizzled `UE8M0` scales.
+/// Each warp (32 lanes) quantizes one 32-element block along `cols` (`cols % 32 == 0`).
+/// Launch with grid `(((rows * (cols / 32)) + 7) / 8, 1, 1)`, block `(256, 1, 1)`.
+export fn mxfp8_quant_bf16(
+    src: [*]addrspace(.global) const u16,
+    dst_fp8: [*]addrspace(.global) u8,
+    d_scale_sw: [*]addrspace(.global) u8,
+    rows: u32,
+    cols: u32,
+    mode: u32,
+) callconv(.nvptx_kernel) void {
+    const tid = tidX();
+    const lane = tid & 31;
+    const warp = tid >> 5;
+    const n_bk = cols >> 5;
+    const n_tk = (n_bk + 3) >> 2;
+    const total_blks = rows * n_bk;
+    const blk_id = ctaidX() * 8 + warp;
+    if (blk_id >= total_blks) return;
+
+    const r = blk_id / n_bk;
+    const bk = blk_id - r * n_bk;
+    const idx = r * cols + (bk << 5) + lane;
+    const v = bf16ToF32Bits(src[idx]);
+    const amax = warpMaxF32(@abs(v));
+    const sc = computeUe8m0Scale(amax, mode);
+    if (lane == 0) {
+        d_scale_sw[swizzleUe8m0Offset(r, bk, n_tk)] = sc.e_byte;
+    }
+    const vs = v * sc.inv_s;
+    dst_fp8[idx] = if (mode != 0) f32ToE5M2(vs) else f32ToE4M3(vs);
+}
+
+var sm_mx_tr: [32 * 33]u16 align(16) addrspace(.shared) = undefined;
+
+/// Single-launch fused MXFP8 (`VEC32_UE8M0`) quantize + transpose:
+/// `src[rows, cols] (BF16) -> dst[cols, rows] (FP8)` + swizzled `UE8M0` scales along `rows` (`rows % 32 == 0`).
+/// Launch with grid `((cols + 31) / 32, rows / 32, 1)`, block `(256, 1, 1)`.
+export fn mxfp8_quant_transpose_bf16(
+    src: [*]addrspace(.global) const u16,
+    dst_fp8: [*]addrspace(.global) u8,
+    d_scale_sw: [*]addrspace(.global) u8,
+    rows: u32,
+    cols: u32,
+    mode: u32,
+) callconv(.nvptx_kernel) void {
+    const tid = tidX();
+    const lane = tid & 31;
+    const warp = tid >> 5;
+    const col_base = ctaidX() * 32;
+    const bk = ctaidY();
+    const row_base = bk * 32;
+    const n_bk = rows >> 5;
+    const n_tk = (n_bk + 3) >> 2;
+
+    // 1. Coalesced 32x32 BF16 load into padded SMEM tile
+    var j: u32 = warp;
+    while (j < 32) : (j += 8) {
+        const in_r = row_base + j;
+        const in_c = col_base + lane;
+        const bits: u16 = if (in_r < rows and in_c < cols) src[in_r * cols + in_c] else 0;
+        sm_mx_tr[j * 33 + lane] = bits;
+    }
+    barSync();
+
+    // 2. Each warp quantizes 4 transposed rows (each 32 elements = 1 MXFP8 block)
+    var r_off: u32 = warp;
+    while (r_off < 32) : (r_off += 8) {
+        const out_r = col_base + r_off;
+        if (out_r < cols) {
+            const v = bf16ToF32Bits(sm_mx_tr[lane * 33 + r_off]);
+            const amax = warpMaxF32(@abs(v));
+            const sc = computeUe8m0Scale(amax, mode);
+            if (lane == 0) {
+                d_scale_sw[swizzleUe8m0Offset(out_r, bk, n_tk)] = sc.e_byte;
+            }
+            const vs = v * sc.inv_s;
+            dst_fp8[out_r * rows + row_base + lane] = if (mode != 0) f32ToE5M2(vs) else f32ToE4M3(vs);
+        }
+    }
+}
+
+// ============================================================================
+// Single-Launch Row-Wise FP8 (OUTER_VEC_32F) Quantization & Fused Transpose

@@ -1119,6 +1119,7 @@ pub fn main(init: std.process.Init) !void {
     var complex_2d = false;
     var quat_2d = false;
     var dendritic = false;
+    var use_fp8 = false;
 
     var args_it = try init.minimal.args.iterateAllocator(gpa);
     defer args_it.deinit();
@@ -1200,6 +1201,8 @@ pub fn main(init: std.process.Init) !void {
             quat_2d = true;
         } else if (std.mem.eql(u8, arg, "--dendritic")) {
             dendritic = true;
+        } else if (std.mem.eql(u8, arg, "--fp8")) {
+            use_fp8 = true;
         } else {
             std.debug.print("Unknown argument: {s}\n", .{arg});
             return error.UnknownArg;
@@ -1245,6 +1248,7 @@ pub fn main(init: std.process.Init) !void {
         mod_m.complex_2d = complex_2d;
         mod_m.quat_2d = quat_2d;
         mod_m.dendritic = dendritic;
+        if (use_fp8) mod_m.enableFp8(&eng_m);
         const perm_mib_m = @as(f64, @floatFromInt(eng_m.perm_arena.offset)) / (1024.0 * 1024.0);
         // Pin hot BF16 weights + live state in L2 SRAM (leaves remaining L2 free for Q2D A_tree & activations at D=1024!)
         const hot_l2_bytes = m_lay.n_decay * @sizeOf(u16) + state_bytes_m;
@@ -1252,7 +1256,7 @@ pub fn main(init: std.process.Init) !void {
 
         if (!eval_only) try ensureDirExists(ckpt_dir);
         try checkOrWriteOptimizerTag(ckpt_dir, opt_kind, resume_ckpt, eval_only);
-        std.debug.print("[OPTIMIZER] {s} | lr={e:.3} wd={d:.3} warmup={d} grad_clip={d:.2}\n", .{ @tagName(opt_kind), lr, wd, warmup_steps, grad_clip });
+        std.debug.print("[OPTIMIZER] {s} | lr={e:.3} wd={d:.3} warmup={d} grad_clip={d:.2} | gemm={s}\n", .{ @tagName(opt_kind), lr, wd, warmup_steps, grad_clip, if (use_fp8) "MXFP8(VEC32_UE8M0)" else "BF16" });
 
         if (resume_ckpt) {
             var ckpt_p: [512]u8 = undefined;

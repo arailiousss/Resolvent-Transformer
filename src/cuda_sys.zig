@@ -99,9 +99,11 @@ pub extern "c" fn cuGraphLaunch(hGraphExec: CUgraphExec, hStream: CUstream) CUre
 pub extern "c" fn cuGraphDestroy(hGraph: CUgraph) CUresult;
 pub extern "c" fn cuGraphExecDestroy(hGraphExec: CUgraphExec) CUresult;
 
-// `cuBLAS` (`libcublas.so.13`) — Native `BF16` Tensor-Core GEMM with `FP32` Accumulation
+// `cuBLAS` (`libcublas.so.13`) & `cuBLASLt` (`libcublasLt.so.13`) — Native `BF16` & Blackwell `FP8 (E4M3)` Tensor-Core GEMMs
 pub const CUDA_R_32F: c_int = 0;
 pub const CUDA_R_16BF: c_int = 14;
+pub const CUDA_R_8F_E4M3: c_int = 28;
+pub const CUDA_R_8F_E5M2: c_int = 29;
 
 pub const CUBLAS_OP_N: c_int = 0;
 pub const CUBLAS_OP_T: c_int = 1;
@@ -110,8 +112,74 @@ pub const CUBLAS_COMPUTE_32F_FAST_16BF: c_int = 75;
 pub const CUBLAS_COMPUTE_32F_FAST_TF32: c_int = 77;
 pub const CUBLAS_GEMM_DEFAULT_TENSOR_OP: c_int = 99;
 
+pub const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
+pub const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
+pub const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
+pub const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
+pub const CUBLASLT_MATMUL_DESC_A_SCALE_MODE: c_int = 31;
+pub const CUBLASLT_MATMUL_DESC_B_SCALE_MODE: c_int = 32;
+pub const CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0: c_int = 2;
+pub const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: c_int = 1;
+
 pub const cublasHandle_t = ?*anyopaque;
 pub const cublasStatus_t = c_int;
+pub const cublasLtHandle_t = ?*anyopaque;
+pub const cublasLtMatmulDesc_t = ?*anyopaque;
+pub const cublasLtMatrixLayout_t = ?*anyopaque;
+pub const cublasLtMatmulPreference_t = ?*anyopaque;
+
+pub const cublasLtMatmulAlgo_t = extern struct {
+    data: [8]u64 = @splat(0),
+};
+
+pub const cublasLtMatmulHeuristicResult_t = extern struct {
+    algo: cublasLtMatmulAlgo_t = .{},
+    workspaceSize: usize = 0,
+    state: cublasStatus_t = 0,
+    wavesCount: f32 = 0.0,
+    reserved: [4]c_int = @splat(0),
+};
+
+pub extern "c" fn cublasLtCreate(lightHandle: *cublasLtHandle_t) cublasStatus_t;
+pub extern "c" fn cublasLtDestroy(lightHandle: cublasLtHandle_t) cublasStatus_t;
+pub extern "c" fn cublasLtMatmulDescCreate(matmulDesc: *cublasLtMatmulDesc_t, computeType: c_int, scaleType: c_int) cublasStatus_t;
+pub extern "c" fn cublasLtMatmulDescDestroy(matmulDesc: cublasLtMatmulDesc_t) cublasStatus_t;
+pub extern "c" fn cublasLtMatmulDescSetAttribute(matmulDesc: cublasLtMatmulDesc_t, attr: c_int, buf: *const anyopaque, sizeInBytes: usize) cublasStatus_t;
+pub extern "c" fn cublasLtMatrixLayoutCreate(matLayout: *cublasLtMatrixLayout_t, dataType: c_int, rows: u64, cols: u64, ld: i64) cublasStatus_t;
+pub extern "c" fn cublasLtMatrixLayoutDestroy(matLayout: cublasLtMatrixLayout_t) cublasStatus_t;
+pub extern "c" fn cublasLtMatmulPreferenceCreate(pref: *cublasLtMatmulPreference_t) cublasStatus_t;
+pub extern "c" fn cublasLtMatmulPreferenceDestroy(pref: cublasLtMatmulPreference_t) cublasStatus_t;
+pub extern "c" fn cublasLtMatmulPreferenceSetAttribute(pref: cublasLtMatmulPreference_t, attr: c_int, buf: *const anyopaque, sizeInBytes: usize) cublasStatus_t;
+pub extern "c" fn cublasLtMatmulAlgoGetHeuristic(
+    lightHandle: cublasLtHandle_t,
+    operationDesc: cublasLtMatmulDesc_t,
+    Adesc: cublasLtMatrixLayout_t,
+    Bdesc: cublasLtMatrixLayout_t,
+    Cdesc: cublasLtMatrixLayout_t,
+    Ddesc: cublasLtMatrixLayout_t,
+    preference: cublasLtMatmulPreference_t,
+    requestedAlgoCount: c_int,
+    heuristicResultsArray: [*]cublasLtMatmulHeuristicResult_t,
+    returnAlgoCount: *c_int,
+) cublasStatus_t;
+pub extern "c" fn cublasLtMatmul(
+    lightHandle: cublasLtHandle_t,
+    computeDesc: cublasLtMatmulDesc_t,
+    alpha: *const anyopaque,
+    A: ?*const anyopaque,
+    Adesc: cublasLtMatrixLayout_t,
+    B: ?*const anyopaque,
+    Bdesc: cublasLtMatrixLayout_t,
+    beta: *const anyopaque,
+    C: ?*const anyopaque,
+    Cdesc: cublasLtMatrixLayout_t,
+    D: ?*anyopaque,
+    Ddesc: cublasLtMatrixLayout_t,
+    algo: *const cublasLtMatmulAlgo_t,
+    workspace: ?*anyopaque,
+    workspaceSizeInBytes: usize,
+    stream: CUstream,
+) cublasStatus_t;
 
 pub extern "c" fn cublasCreate_v2(handle: *cublasHandle_t) cublasStatus_t;
 pub extern "c" fn cublasDestroy_v2(handle: cublasHandle_t) cublasStatus_t;
@@ -427,5 +495,172 @@ pub const VramArena = struct {
         const out = self.base + self.offset;
         self.offset += aligned;
         return out;
+    }
+};
+
+pub const Fp8PlanKey = struct {
+    m: u32,
+    n: u32,
+    k: u32,
+    type_a: c_int,
+    type_b: c_int,
+    type_c: c_int,
+    scale_a: CUdeviceptr,
+    scale_b: CUdeviceptr,
+};
+
+pub const Fp8Plan = struct {
+    key: Fp8PlanKey,
+    desc: cublasLtMatmulDesc_t,
+    lay_a: cublasLtMatrixLayout_t,
+    lay_b: cublasLtMatrixLayout_t,
+    lay_c: cublasLtMatrixLayout_t,
+    algo: cublasLtMatmulAlgo_t,
+};
+
+/// Cached Blackwell `FP8 (E4M3 x E4M3 -> FP32/BF16)` `cuBLASLt` runner.
+/// All descriptors & heuristics are cached on first shape hit (before CUDA Graph capture),
+/// so graph-captured training steps execute zero host setup and a single `cublasLtMatmul` node.
+pub const Fp8GemmRunner = struct {
+    lt: cublasLtHandle_t = null,
+    d_ws: CUdeviceptr = 0,
+    ws_cap: usize = 32 * 1024 * 1024,
+    plans: [32]Fp8Plan = undefined,
+    n_plans: usize = 0,
+
+    pub fn init() Fp8GemmRunner {
+        var self = Fp8GemmRunner{};
+        checkCu(cublasLtCreate(&self.lt), "cublasLtCreate");
+        checkCu(cuMemAlloc_v2(&self.d_ws, self.ws_cap), "Fp8GemmRunner workspace");
+        return self;
+    }
+
+    pub fn deinit(self: *Fp8GemmRunner) void {
+        for (self.plans[0..self.n_plans]) |p| {
+            if (p.lay_a != null) _ = cublasLtMatrixLayoutDestroy(p.lay_a);
+            if (p.lay_b != null) _ = cublasLtMatrixLayoutDestroy(p.lay_b);
+            if (p.lay_c != null) _ = cublasLtMatrixLayoutDestroy(p.lay_c);
+            if (p.desc != null) _ = cublasLtMatmulDescDestroy(p.desc);
+        }
+        self.n_plans = 0;
+        if (self.d_ws != 0) {
+            _ = cuMemFree_v2(self.d_ws);
+            self.d_ws = 0;
+        }
+        if (self.lt != null) {
+            _ = cublasLtDestroy(self.lt);
+            self.lt = null;
+        }
+    }
+
+    fn getOrCreatePlan(self: *Fp8GemmRunner, key: Fp8PlanKey) *const Fp8Plan {
+        for (self.plans[0..self.n_plans]) |*p| {
+            if (p.key.m == key.m and p.key.n == key.n and p.key.k == key.k and
+                p.key.type_a == key.type_a and p.key.type_b == key.type_b and
+                p.key.type_c == key.type_c and p.key.scale_a == key.scale_a and p.key.scale_b == key.scale_b)
+            {
+                return p;
+            }
+        }
+        if (self.n_plans >= self.plans.len) {
+            std.debug.panic("Fp8GemmRunner plan cache overflow (max {d})", .{self.plans.len});
+        }
+        var desc: cublasLtMatmulDesc_t = null;
+        checkCu(cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "ltDescCreate");
+        var op_t: c_int = CUBLAS_OP_T;
+        var op_n: c_int = CUBLAS_OP_N;
+        checkCu(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, @sizeOf(c_int)), "ltSetTransA");
+        checkCu(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, @sizeOf(c_int)), "ltSetTransB");
+        var ptr_sa: CUdeviceptr = key.scale_a;
+        var ptr_sb: CUdeviceptr = key.scale_b;
+        checkCu(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, @ptrCast(&ptr_sa), @sizeOf(CUdeviceptr)), "ltSetScaleA");
+        checkCu(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, @ptrCast(&ptr_sb), @sizeOf(CUdeviceptr)), "ltSetScaleB");
+        var smode: c_int = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        checkCu(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &smode, @sizeOf(c_int)), "ltSetScaleModeA");
+        checkCu(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, @sizeOf(c_int)), "ltSetScaleModeB");
+
+        var lay_a: cublasLtMatrixLayout_t = null;
+        var lay_b: cublasLtMatrixLayout_t = null;
+        var lay_c: cublasLtMatrixLayout_t = null;
+        // Col-major TN: A_col is [k, n] (W_row [n, k]), B_col is [k, m] (X_row [m, k]), C_col is [n, m] (C_row [m, n])
+        checkCu(cublasLtMatrixLayoutCreate(&lay_a, key.type_a, key.k, key.n, @intCast(key.k)), "ltLayA");
+        checkCu(cublasLtMatrixLayoutCreate(&lay_b, key.type_b, key.k, key.m, @intCast(key.k)), "ltLayB");
+        checkCu(cublasLtMatrixLayoutCreate(&lay_c, key.type_c, key.n, key.m, @intCast(key.n)), "ltLayC");
+
+        var pref: cublasLtMatmulPreference_t = null;
+        checkCu(cublasLtMatmulPreferenceCreate(&pref), "ltPrefCreate");
+        var ws_max: usize = self.ws_cap;
+        checkCu(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_max, @sizeOf(usize)), "ltPrefWs");
+
+        var res: [1]cublasLtMatmulHeuristicResult_t = .{.{}};
+        var returned: c_int = 0;
+        const hrc = cublasLtMatmulAlgoGetHeuristic(self.lt, desc, lay_a, lay_b, lay_c, lay_c, pref, 1, &res, &returned);
+        _ = cublasLtMatmulPreferenceDestroy(pref);
+        if (hrc != 0 or returned == 0 or res[0].state != 0) {
+            std.debug.panic("cublasLtMatmulAlgoGetHeuristic(FP8) failed: rc={d} ret={d} state={d} (M={d}, N={d}, K={d})", .{ hrc, returned, res[0].state, key.m, key.n, key.k });
+        }
+
+        const idx = self.n_plans;
+        self.plans[idx] = .{
+            .key = key,
+            .desc = desc,
+            .lay_a = lay_a,
+            .lay_b = lay_b,
+            .lay_c = lay_c,
+            .algo = res[0].algo,
+        };
+        self.n_plans += 1;
+        return &self.plans[idx];
+    }
+
+    /// Row-major `C[m, n] = alpha * (X_fp8[m, k] * *d_scale_X) @ (W_fp8[n, k] * *d_scale_W)^T + beta * C[m, n]`.
+    pub fn gemmRowMajorNT(
+        self: *Fp8GemmRunner,
+        stream: CUstream,
+        m: u32,
+        n: u32,
+        k: u32,
+        alpha: f32,
+        d_X: CUdeviceptr,
+        type_X: c_int,
+        d_scale_X: CUdeviceptr,
+        d_W: CUdeviceptr,
+        type_W: c_int,
+        d_scale_W: CUdeviceptr,
+        beta: f32,
+        d_C: CUdeviceptr,
+        type_c: c_int,
+    ) void {
+        const plan = self.getOrCreatePlan(.{
+            .m = m,
+            .n = n,
+            .k = k,
+            .type_a = type_W,
+            .type_b = type_X,
+            .type_c = type_c,
+            .scale_a = d_scale_W,
+            .scale_b = d_scale_X,
+        });
+        var al = alpha;
+        var be = beta;
+        const rc = cublasLtMatmul(
+            self.lt,
+            plan.desc,
+            &al,
+            @ptrFromInt(d_W),
+            plan.lay_a,
+            @ptrFromInt(d_X),
+            plan.lay_b,
+            &be,
+            @ptrFromInt(d_C),
+            plan.lay_c,
+            @ptrFromInt(d_C),
+            plan.lay_c,
+            &plan.algo,
+            @ptrFromInt(self.d_ws),
+            self.ws_cap,
+            stream,
+        );
+        if (rc != 0) std.debug.panic("cublasLtMatmul(FP8) failed: rc={d} (M={d}, N={d}, K={d})", .{ rc, m, n, k });
     }
 };

@@ -541,6 +541,7 @@ pub const GpuEngineV6 = struct {
     wgrad_stream: cu.CUstream = null,
     blas: cu.cublasHandle_t = null,
     wgrad_blas: cu.cublasHandle_t = null,
+    fp8: cu.Fp8GemmRunner = .{},
     perm_arena: cu.VramArena = .{},
     work_arena: cu.VramArena = .{},
 
@@ -626,6 +627,7 @@ pub const GpuEngineV6 = struct {
         if (self.pinned_seq_raw != null) _ = cu.cuMemFreeHost(self.pinned_seq_raw);
         self.work_arena.deinit();
         self.perm_arena.deinit();
+        self.fp8.deinit();
         if (self.wgrad_blas != null) _ = cu.cublasDestroy_v2(self.wgrad_blas);
         if (self.blas != null) _ = cu.cublasDestroy_v2(self.blas);
         if (self.wgrad_stream != null) _ = cu.cuStreamDestroy_v2(self.wgrad_stream);
