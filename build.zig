@@ -238,4 +238,42 @@ pub fn build(b: *std.Build) void {
     });
     const install_pk_prove = b.addInstallArtifact(pk_prove_exe, .{});
     b.getInstallStep().dependOn(&install_pk_prove.step);
+
+    // -------------------------------------------------------------------------
+    // Convenience Zig Run Steps (no .sh wrappers required):
+    //   `zig build prove-all | probes-hxh | train-hxh | talk-hxh`
+    // -------------------------------------------------------------------------
+    const prove_all_step = b.step("prove-all", "Run all 4 FP64 mathematical, PTX, and determinism proof suites");
+    const run_radam_prove = b.addRunArtifact(radam_prove_exe);
+    const run_mslot_prove = b.addRunArtifact(mslot_exe);
+    run_mslot_prove.addArgs(&.{ "--alt", "--proof-only" });
+    const run_pk_prove = b.addRunArtifact(pk_prove_exe);
+    run_radam_prove.step.dependOn(&run_prove.step);
+    run_mslot_prove.step.dependOn(&run_radam_prove.step);
+    run_pk_prove.step.dependOn(&run_mslot_prove.step);
+    prove_all_step.dependOn(&run_pk_prove.step);
+
+    const probes_hxh_step = b.step("probes-hxh", "Run the H x H 6-probe mechanistic expressivity suite (0.85M params)");
+    const run_probes_hxh = b.addRunArtifact(mslot_exe);
+    run_probes_hxh.addArgs(&.{ "--alt", "--quat-1d", "--quat-2d", "--d", "256", "--l", "4", "--m", "64", "--lr", "2e-3", "--steps-mult", "2" });
+    run_probes_hxh.addPassthruArgs();
+    probes_hxh_step.dependOn(&run_probes_hxh.step);
+
+    const train_hxh_step = b.step("train-hxh", "Train 1024xL8 H x H + Resolvent Muon flagship (lr=2.5e-4, wd=0.05)");
+    const run_train_hxh = b.addRunArtifact(train_exe);
+    run_train_hxh.addArgs(&.{
+        "--alt-m", "64", "--quat-1d", "--quat-2d", "--optimizer", "muon",
+        "--d", "1024", "--l", "8", "--batch-bytes", "4096",
+        "--lr", "2.5e-4", "--wd", "0.05",
+        "--eval-every", "2500", "--save-every", "2500",
+        "--ckpt-dir", "checkpoints/hxh_muon_d1024_l8_chronicle",
+    });
+    run_train_hxh.addPassthruArgs();
+    train_hxh_step.dependOn(&run_train_hxh.step);
+
+    const talk_hxh_step = b.step("talk-hxh", "Zero-GPU pure-CPU byte inference on H x H checkpoints");
+    const run_talk_hxh = b.addRunArtifact(talk_exe);
+    run_talk_hxh.addArgs(&.{ "--hxh", "--ckpt", "checkpoints/hxh_muon_d1024_l8_chronicle/latest.v6ckpt" });
+    run_talk_hxh.addPassthruArgs();
+    talk_hxh_step.dependOn(&run_talk_hxh.step);
 }

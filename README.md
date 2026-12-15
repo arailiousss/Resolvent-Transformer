@@ -149,23 +149,17 @@ Requires **Zig `0.17.1+`** and **CUDA** (`ptxas`, `libcuda`, `libcublas` — aut
 # Build all binaries (Zig -> PTX -> cubin; add -Darch=sm_100a for B200 or -Darch=sm_90 for H100)
 zig build --release=fast
 
-# Run mathematical & FP64 gradient proof suites (zero external dataset required)
-./zig-out/bin/resolvent-prove
-./zig-out/bin/resolvent-adam-prove
-./zig-out/bin/resolvent-mslot --alt --proof-only
-./zig-out/bin/resolvent-pk-prove
+# Run all 4 mathematical & FP64 gradient proof suites (zero external dataset required)
+zig build prove-all --release=fast
 
-# Run mechanistic probe suite (MQAR-24, Selective Copy, S5, Dyck-3, Parity)
-./zig-out/bin/resolvent-mslot --alt --d 256 --l 4 --m 64 --lr 2e-3 --steps-mult 2
+# Run the H x H 6-probe mechanistic suite (MQAR-24, Selective Copy, S5, Dyck-3, Parity)
+zig build probes-hxh --release=fast
 
 # Train H x H Flagship (1024xL8, 21.83M active params, Resolvent Muon, 0 warmup, 0 grad clip)
-./zig-out/bin/resolvent-train \
-  --alt-m 64 --quat-1d --quat-2d --optimizer muon \
-  --d 1024 --l 8 --batch-bytes 4096 --lr 2.5e-4 --wd 0.05 \
-  --eval-every 2500 --save-every 2500 --ckpt-dir checkpoints/hxh_muon_d1024_l8_chronicle
+zig build train-hxh --release=fast
 
-# Pure-CPU zero-GPU byte inference (supports 1D, Alt-M R x R, and Alt-M H x H checkpoints!)
-./zig-out/bin/resolvent-talk --hxh --ckpt checkpoints/hxh_muon_d1024_l8_chronicle/latest.v6ckpt --prompt "int main(void) {" --bytes 256
+# Pure-CPU zero-GPU byte inference (~1,000 B/s; supports 1D, Alt-M R x R, and Alt-M H x H)
+zig build talk-hxh --release=fast -- --prompt "int main(void) {" --bytes 256
 
 # Launch live ML Observatory Web UI (http://localhost:8788, zero GPU touch)
 python3 web_dashboard.py
