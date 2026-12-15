@@ -70,7 +70,7 @@ where $a_t, q_t \in \mathbb{R}^M$ satisfy $\|a_t\|_2 = \|q_t\|_2 = 1$ and $\beta
 Any diagonal real ($\mathbb{R}$) or complex ($\mathbb{C}$) state-space transition satisfies $A_1 A_2 = A_2 A_1$ (Abelian). By Merrill, Petty & Sabharwal (ICML 2024), constant-depth Abelian linear RNNs lie inside $\text{TC}^0$ and **cannot** track non-solvable group word problems (such as $A_5$ or $S_5$ permutations) or arbitrary order-dependent 3D frame compositions.
 
 **Why `ℍ` Breaks the Bottleneck While Preserving $O(\log T)$ Parallel Scans:**
-1. **Non-Abelian Expressivity:** Unit quaternions form $\text{SU}(2)$, a compact non-Abelian Lie group whose finite subgroups include the binary icosahedral group $2I$ (double cover of the non-solvable simple group $A_5$). Consequently, a single `1D` `ℍ` layer already breaks commutativity ($p q \neq q p$), and alternating `1D` (`SU(2)`) + `2D` (`M=64` unitary quaternion Householder) solves `S₅` (`100.0%` ID / `99.98%` 3×-OOD), `Selective Copy` (`100.0%` / `100.0%` 4×-OOD), `Parity Z₂` (`100.0%` / `100.0%` 4×-OOD), and `Dyck-3` (`99.39%` / `97.62%` 4×-OOD) at `0.85M` params.
+1. **Non-Abelian Expressivity (`A₅` in `1D`, `S₅` in `2D`):** Unit quaternions form $\text{SU}(2)$, a compact non-Abelian Lie group whose finite subgroups include the binary icosahedral group $2I$ (double cover of the non-solvable simple group $A_5$). While $S_5$ contains odd permutations (reflections, $\det = -1$) that do not embed in $\text{SO}(3)$ alone, alternating `1D` $\text{SU}(2)$ rotors with `2D` unitary quaternion Householder reflections ($M = 64$, capable of $\det = -1$ reflections) covers both even and odd non-Abelian group structures — empirically achieving `100.0%` ID / `99.98%` 3×-OOD on `S₅`, `100.0%` / `100.0%` 4×-OOD on `Selective Copy`, `100.0%` / `100.0%` 4×-OOD on `Parity Z₂`, and `99.39%` / `97.62%` 4×-OOD on `Dyck-3` at `0.85M` params.
 2. **The Proven Algebraic Ceiling (Frobenius 1877, Hurwitz 1898, Adams 1960):**
    - **Hurwitz's Theorem:** The only normed division algebras over $\mathbb{R}$ are $\mathbb{R}$ (`1D`), $\mathbb{C}$ (`2D`), $\mathbb{H}$ (`4D`), and $\mathbb{O}$ (`8D`, octonions).
    - **Frobenius's Theorem:** The only **associative** finite-dimensional real division algebras are $\mathbb{R}$, $\mathbb{C}$, and $\mathbb{H}$.
@@ -92,9 +92,9 @@ $$H_C = A_{\text{chunk}} H_0 + Q_{\text{chunk}}, \qquad A_{\text{chunk}} = I_{4M
 **2. Exact Backward `A_tree` Transpose Reuse (`0` `A@A` GEMMs in Backward):**
 In the forward Blelloch up-sweep over $n_{\text{ch}} = 128$ chunks, every tree node stores the exact product $A^{(l)}[k] = A^{(l-1)}[2k+1] \cdot A^{(l-1)}[2k]$. By the reverse-mode adjoint of linear recurrence $H_{c+1} = A_c H_c + Q_c$:
 $$\bar{H}_c = A_c^\top \bar{H}_{c+1} + \bar{Q}_c$$
-For any composite block $A_{\text{blk}} = A_2 A_1$, its exact adjoint is:
+For any composite block $A_{\text{blk}} = A_2 A_1$, its exact real-matrix adjoint is:
 $$(A_2 A_1)^\top = A_1^\top A_2^\top$$
-which reverses the order of factors automatically when transposed! Therefore, the backward Blelloch scan requires **zero `A@A` matrix multiplications** — it reads the exact forward `d_A_tree` nodes in reverse via `CUBLAS_OP_T`.
+*(where $L(\beta)^\top = L(\bar{\beta})$ automatically conjugates each left-quaternion block upon real transposition)*, which reverses the order of factors automatically when transposed! Therefore, the backward Blelloch scan requires **zero `A@A` matrix multiplications** — it reads the exact forward `d_A_tree` nodes in reverse via `CUBLAS_OP_T`.
 - **Empirical Verification:** `2.13×` faster `scan_bwd` (`0.294 ms → 0.138 ms`), verified against `FP64` finite differences to **`cos = 0.999999`** (`max abs diff = 5.78e-6`). $\blacksquare$
 
 ---
@@ -106,11 +106,11 @@ $$M_t = \mu M_{t-1} + G_t, \qquad O_t = \operatorname{NS}_5(G_t + \mu M_t) \appr
 $$W_{t+1} = (1 - \eta\,\text{wd})\, W_t - \eta_{\text{muon}}\, O_t, \qquad \eta_{\text{muon}} = \frac{0.2 \sqrt{\max(R, C)}}{\max(1, L/4)}\,\eta$$
 
 **Proof of Permanent ($t \to \infty$) Spectral Boundedness:**
-Since $\operatorname{NS}_5$ converges to the polar factor $U_t V_t^\top$, $\|O_t\|_{\text{op}} = 1$ on every step regardless of gradient magnitude $\|G_t\|_F$. Taking the operator norm of the update:
-$$\|W_{t+1}\|_{\text{op}} \le (1 - \eta\,\text{wd})\|W_t\|_{\text{op}} + \eta_{\text{muon}}$$
+5-step quintic Newton-Schulz ($\operatorname{NS}_5$ with coefficients `(3.4445, -4.7750, 2.0315)`) maps all non-zero singular values of the normalized momentum into $[0.7, 1.3]$, so $\|O_t\|_{\text{op}} \le c_{\text{NS}} \approx 1.3$ (and $= 1.0$ for the exact polar factor $U_t V_t^\top$) on every step regardless of gradient magnitude $\|G_t\|_F$. Taking the operator norm of the update via the triangle inequality:
+$$\|W_{t+1}\|_{\text{op}} \le (1 - \eta\,\text{wd})\|W_t\|_{\text{op}} + c_{\text{NS}}\,\eta_{\text{muon}}$$
 This is a linear contraction with **exact step-independent fixed point**:
-$$\|W\|_{\text{op}}^{\max} = \frac{\eta_{\text{muon}}}{\eta\,\text{wd}} = \frac{0.2\sqrt{\max(R, C)}}{\max(1, L/4)\,\text{wd}}$$
-Notice **$\eta$ cancels out completely**:
+$$\|W\|_{\text{op}}^{\max} = \frac{c_{\text{NS}}\,\eta_{\text{muon}}}{\eta\,\text{wd}} = c_{\text{NS}}\,\frac{0.2\sqrt{\max(R, C)}}{\max(1, L/4)\,\text{wd}}$$
+Notice **$\eta$ cancels out completely** ($c_{\text{NS}} \in [1.0, 1.3]$):
 - For `D = 1024, L = 8` (`0.2√1024 / 2 = 3.2`):
   - `wd = 0.001` $\implies \|W\|_{\text{op}}^{\max} = 3{,}200$ (effectively unbounded — empirically blew up to `p95_gnorm = 415` at `6–9 GB`!).
   - **`wd = 0.05`** $\implies \|W\|_{\text{op}}^{\max} = 64$ (steady-state $\sigma_{\max} \approx 14\text{–}22$, Lyapunov-bounded for $t \to \infty$ continual learning!).
