@@ -4,7 +4,7 @@
 [![Target: Blackwell sm_120a](https://img.shields.io/badge/CUDA-Blackwell%20sm__120a-76b900.svg)](#5-blackwell-sm_120a-silicon-engine)
 [![Dependencies: Zero Python/PyTorch](https://img.shields.io/badge/Dependencies-Zero%20Python%20%2F%20PyTorch-blue.svg)](#6-build--usage)
 
-A minimal, **pure byte-level, `O(1)`-memory** sequence architecture built from scratch in **Pure Zig** (`~18.5k` LOC compiling directly to NVIDIA Blackwell `sm_120a` PTX/cubin + `libcuda`/`libcublas`, zero Python or PyTorch in training or inference).
+A minimal, **pure byte-level, `O(1)`-memory** sequence architecture built from scratch in **Pure Zig** (`~18.5k` LOC compiling directly to NVIDIA Blackwell `sm_120a` PTX/cubin + `libcuda`/`libcublas`, zero Python or PyTorch in training or inference). Full formal derivations and proofs are in [`docs/THEORY_AND_PROOFS.md`](docs/THEORY_AND_PROOFS.md).
 
 - **One unified `ℍ × ℍ` dynamical law (`2.5 D²` params/layer):** No Softmax Attention, no `MLP/FFN`, no KV cache, no `conv1d`, no BPE tokenizer, no multi-head splitting, no `exp`/`sigmoid`/`SiLU` in the recurrence, and **zero dead rows**.
 - **Non-Abelian Hurwitz Quaternion dynamics (`1D` `SU(2)` Cayley + `2D` Unitary Quaternion Householder `M = 64`):** Reaches the proven algebraic ceiling of associative normed division algebras (Frobenius 1877, Hurwitz 1898, Adams 1960), giving order-sensitive 3D rotational memory with strictly bounded spectrum ($|\lambda| \le 1$).
@@ -164,6 +164,9 @@ zig build --release=fast
   --d 1024 --l 8 --batch-bytes 4096 --lr 2.5e-4 --wd 0.05 \
   --eval-every 2500 --save-every 2500 --ckpt-dir checkpoints/hxh_muon_d1024_l8_chronicle
 
+# Pure-CPU zero-GPU byte inference (supports 1D, Alt-M R x R, and Alt-M H x H checkpoints!)
+./zig-out/bin/resolvent-talk --hxh --ckpt checkpoints/hxh_muon_d1024_l8_chronicle/latest.v6ckpt --prompt "int main(void) {" --bytes 256
+
 # Launch live ML Observatory Web UI (http://localhost:8788, zero GPU touch)
 python3 web_dashboard.py
 ```
@@ -174,6 +177,7 @@ python3 web_dashboard.py
 
 | Path | Role |
 | :--- | :--- |
+| `docs/THEORY_AND_PROOFS.md` | Formal mathematical proofs (Unitarity, Hurwitz ceiling, WY-Blelloch `A_tree` adjoint, Muon equilibrium, falsified epicycles) |
 | `build.zig` | Compiles all `.zig` PTX kernel modules to `sm_120a` cubins and builds every binary |
 | `src/kernels_pk_sm120a.zig` | `1D` `SU(2)` Cayley scans, `2D` unitary quaternion Householder WY-Blelloch, batched Muon NS-5, and `M = D²` Product-Key kernels |
 | `src/kernels_sm120a.zig` | Zero-$\gamma$ `RMSNorm`, fused Softmax-CE, `1D` real Householder scans, `AdamW`, and `Resolvent Adam` |

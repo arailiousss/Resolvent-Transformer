@@ -53,8 +53,11 @@ const LivingEntityCpu = struct {
     D: usize,
     L: usize,
     M: usize, // 1 for 1D Householder (v1), alt_m (e.g. 64) for Alt(M=1 -> M=alt_m) (v2)
-    P: usize, // rows of W_in per layer
+    P: usize, // rows of W_in per odd (2D) layer
     is_alt_m: bool,
+    tight_2d: bool,
+    quat_1d: bool,
+    quat_2d: bool,
     opt_step: u64,
     E_in: []f32, // [256, D] exact FP32 embedding lookup (matches GPU Line 1)
     W_bf16: []f32, // [n_decay] BF16-quantized 2D weights in f32 (matches GPU Tensor Cores)
@@ -76,7 +79,7 @@ const LivingEntityCpu = struct {
     len_W_in: usize,
     len_W_out: usize,
 
-    fn loadReadOnly(gpa: std.mem.Allocator, ckpt_path: []const u8, zero_h: bool) !LivingEntityCpu {
+    fn loadReadOnly(gpa: std.mem.Allocator, ckpt_path: []const u8, zero_h: bool, quat_1d: bool, quat_2d: bool) !LivingEntityCpu {
         var pbuf: [512]u8 = undefined;
         const ps = try std.fmt.bufPrint(&pbuf, "{s}\x00", .{ckpt_path});
         const pz: [*:0]const u8 = @ptrCast(ps.ptr);
@@ -91,14 +94,31 @@ const LivingEntityCpu = struct {
         const l: usize = hdr.L;
         const is_alt_m = (hdr.version == 2);
         const m: usize = if (is_alt_m) @as(usize, hdr.n_channels) else 1;
-        const p: usize = if (is_alt_m) @max(2 * d, ((d + 2 * m + 8 + d - 1) / d) * d) else 2 * d;
         const len_E = 256 * d;
-        const len_W_in = p * d;
         const len_W_out = d * d;
         const base_W_in = len_E;
-        const base_W_out = base_W_in + l * len_W_in;
+
+        // Auto-detect standard padded P vs zero-dead-row tight_2d P from hdr.n_total
+        const p_pad: usize = if (is_alt_m) @max(2 * d, ((d + 2 * m + 8 + d - 1) / d) * d) else 2 * d;
+        const p_tight: usize = if (is_alt_m) d + ((2 * m + 4 + 15) / 16) * 16 else 2 * d;
+
+        var sum_win_pad: usize = 0;
+        var sum_win_tight: usize = 0;
+        for (0..l) |li| {
+            const is_1d = !is_alt_m or (li & 1) == 0;
+            sum_win_pad += (if (is_1d) 2 * d else p_pad) * d;
+            sum_win_tight += (if (is_1d) 2 * d else p_tight) * d;
+        }
+        const n_tot_pad = len_E + sum_win_pad + l * len_W_out + l * d;
+        const n_tot_tight = len_E + sum_win_tight + l * len_W_out + l * d;
+
+        const tight_2d = (hdr.n_total == n_tot_tight and n_tot_tight != n_tot_pad);
+        const p: usize = if (tight_2d) p_tight else p_pad;
+        const sum_win: usize = if (tight_2d) sum_win_tight else sum_win_pad;
+        const base_W_out = base_W_in + sum_win;
         const n_decay = base_W_out + l * len_W_out;
         const n_total = n_decay + l * d;
+        const len_W_in = p * d;
         if (hdr.n_total != n_total) return error.CkptShapeMismatch;
 
         const raw_w = try gpa.alloc(f32, n_total);
@@ -137,6 +157,9 @@ const LivingEntityCpu = struct {
             .M = m,
             .P = p,
             .is_alt_m = is_alt_m,
+            .tight_2d = tight_2d,
+            .quat_1d = quat_1d,
+            .quat_2d = quat_2d,
             .opt_step = hdr.opt_step,
             .E_in = E_in,
             .W_bf16 = W_bf16,
@@ -144,7 +167,7 @@ const LivingEntityCpu = struct {
             .h = h,
             .x = try gpa.alloc(f32, d),
             .x_n = try gpa.alloc(f32, d),
-            .ug = try gpa.alloc(f32, p),
+            .ug = try gpa.alloc(f32, @max(2 * d, p)),
             .h_q = try gpa.alloc(f32, d),
             .a_buf = try gpa.alloc(f32, m),
             .q_buf = try gpa.alloc(f32, m),
@@ -209,33 +232,77 @@ const LivingEntityCpu = struct {
         @memcpy(self.x, self.E_in[@as(usize, byte) * d ..][0..d]);
 
         // Line 2: `for (layers) |*L|`
+        var win_off: usize = self.base_W_in;
         for (0..self.L) |l| {
-            const W_in = self.W_bf16[self.base_W_in + l * self.len_W_in ..][0..self.len_W_in];
+            const is_1d = !self.is_alt_m or (l & 1) == 0;
+            const win_rows: usize = if (is_1d) 2 * d else self.P;
+            const W_in = self.W_bf16[win_off .. win_off + win_rows * d];
+            win_off += win_rows * d;
             const W_out = self.W_bf16[self.base_W_out + l * self.len_W_out ..][0..self.len_W_out];
             const bg = self.b_g[l * d ..][0..d];
 
             // Line 3: `const x_n = rmsNorm(x);`
             rmsNormBf16(self.x, self.x_n);
 
-            if (!self.is_alt_m or (l & 1) == 0) {
+            if (is_1d) {
                 const h_l = self.h[l * self.M * d ..][0..d];
                 // Line 4: `const u, const g_raw = matVecSplit(L.W_in, x_n);`
                 for (0..2 * d) |r| {
                     self.ug[r] = dotSimd(W_in[r * d ..][0..d], self.x_n);
                 }
-                // Line 5: `const g = g_raw + L.b_g; L.h = ((1 - g*g)*L.h + 2*g*g*u) / (1 + g*g);`
-                for (0..d) |i| {
-                    const u = self.ug[i];
-                    const g = self.ug[d + i] + bg[i];
-                    const g2 = g * g;
-                    const h_new = ((1.0 - g2) * h_l[i] + 2.0 * g2 * u) / (1.0 + g2);
-                    h_l[i] = h_new;
-                    self.h_q[i] = roundBf16(h_new);
+                if (self.quat_1d) {
+                    const qd = d >> 2;
+                    for (0..qd) |k| {
+                        const ur = self.ug[4 * k];
+                        const ux = self.ug[4 * k + 1];
+                        const uy = self.ug[4 * k + 2];
+                        const uz = self.ug[4 * k + 3];
+                        const g = self.ug[d + k] + bg[k];
+                        const wx = self.ug[d + qd + k] + bg[qd + k];
+                        const wy = self.ug[d + 2 * qd + k] + bg[2 * qd + k];
+                        const wz = self.ug[d + 3 * qd + k] + bg[3 * qd + k];
+                        const p_v = 1.0 + g * g;
+                        const inv = 1.0 / (p_v * p_v + wx * wx + wy * wy + wz * wz);
+                        const mr = 2.0 * p_v * inv - 1.0;
+                        const mx = -2.0 * wx * inv;
+                        const my = -2.0 * wy * inv;
+                        const mz = -2.0 * wz * inv;
+                        const omr = 1.0 - mr;
+                        const omx = -mx;
+                        const omy = -my;
+                        const omz = -mz;
+                        const hr = h_l[4 * k];
+                        const hx = h_l[4 * k + 1];
+                        const hy = h_l[4 * k + 2];
+                        const hz = h_l[4 * k + 3];
+                        const nr = (mr * hr - mx * hx - my * hy - mz * hz) + (omr * ur - omx * ux - omy * uy - omz * uz);
+                        const nx = (mr * hx + mx * hr + my * hz - mz * hy) + (omr * ux + omx * ur + omy * uz - omz * uy);
+                        const ny = (mr * hy - mx * hz + my * hr + mz * hx) + (omr * uy - omx * uz + omy * ur + omz * ux);
+                        const nz = (mr * hz + mx * hy - my * hx + mz * hr) + (omr * uz + omx * uy - omy * ux + omz * ur);
+                        h_l[4 * k] = nr;
+                        h_l[4 * k + 1] = nx;
+                        h_l[4 * k + 2] = ny;
+                        h_l[4 * k + 3] = nz;
+                        self.h_q[4 * k] = roundBf16(nr);
+                        self.h_q[4 * k + 1] = roundBf16(nx);
+                        self.h_q[4 * k + 2] = roundBf16(ny);
+                        self.h_q[4 * k + 3] = roundBf16(nz);
+                    }
+                } else {
+                    // Line 5: `const g = g_raw + L.b_g; L.h = ((1 - g*g)*L.h + 2*g*g*u) / (1 + g*g);`
+                    for (0..d) |i| {
+                        const u = self.ug[i];
+                        const g = self.ug[d + i] + bg[i];
+                        const g2 = g * g;
+                        const h_new = ((1.0 - g2) * h_l[i] + 2.0 * g2 * u) / (1.0 + g2);
+                        h_l[i] = h_new;
+                        self.h_q[i] = roundBf16(h_new);
+                    }
                 }
             } else {
                 const m = self.M;
                 const H_l = self.h[l * m * d ..][0 .. m * d];
-                const rows_active = d + 2 * m + 1;
+                const rows_active = d + 2 * m + (if (self.quat_2d) @as(usize, 4) else @as(usize, 1));
                 for (0..rows_active) |r| {
                     self.ug[r] = dotSimd(W_in[r * d ..][0..d], self.x_n);
                 }
@@ -253,9 +320,6 @@ const LivingEntityCpu = struct {
                     self.a_buf[mi] = self.ug[d + mi] * a_rstd;
                     self.q_buf[mi] = self.ug[d + m + mi] * q_rstd;
                 }
-                const g = self.ug[d + 2 * m] + bg[0];
-                const g2 = g * g;
-                const beta = (2.0 * g2) / (1.0 + g2);
 
                 @memset(self.k_buf, 0.0);
                 for (0..m) |mi| {
@@ -269,19 +333,61 @@ const LivingEntityCpu = struct {
                     }
                 }
                 @memset(self.y_buf, 0.0);
-                for (0..m) |mi| {
-                    const ba: @Vector(8, f32) = @splat(beta * self.a_buf[mi]);
-                    const qm: @Vector(8, f32) = @splat(self.q_buf[mi]);
-                    const row = H_l[mi * d ..][0..d];
-                    var j: usize = 0;
-                    while (j < d) : (j += 8) {
-                        const uv: @Vector(8, f32) = self.ug[j..][0..8].*;
-                        const kv: @Vector(8, f32) = self.k_buf[j..][0..8].*;
-                        const hv: @Vector(8, f32) = row[j..][0..8].*;
-                        const h_new = @mulAdd(@Vector(8, f32), ba, uv - kv, hv);
-                        row[j..][0..8].* = h_new;
-                        const yv: @Vector(8, f32) = self.y_buf[j..][0..8].*;
-                        self.y_buf[j..][0..8].* = @mulAdd(@Vector(8, f32), qm, h_new, yv);
+                if (self.quat_2d) {
+                    const g = self.ug[d + 2 * m] + bg[0];
+                    const wx = self.ug[d + 2 * m + 1] + bg[1];
+                    const wy = self.ug[d + 2 * m + 2] + bg[2];
+                    const wz = self.ug[d + 2 * m + 3] + bg[3];
+                    const p_v = 1.0 + g * g;
+                    const inv = 1.0 / (p_v * p_v + wx * wx + wy * wy + wz * wz);
+                    const br = 2.0 - 2.0 * p_v * inv;
+                    const bx = 2.0 * wx * inv;
+                    const by = 2.0 * wy * inv;
+                    const bz = 2.0 * wz * inv;
+                    const qd = d >> 2;
+                    // Precompute dlt = qMul(bt, u - kv) into self.h_q temporarily
+                    for (0..qd) |k| {
+                        const er = self.ug[4 * k] - self.k_buf[4 * k];
+                        const ex = self.ug[4 * k + 1] - self.k_buf[4 * k + 1];
+                        const ey = self.ug[4 * k + 2] - self.k_buf[4 * k + 2];
+                        const ez = self.ug[4 * k + 3] - self.k_buf[4 * k + 3];
+                        self.h_q[4 * k] = br * er - bx * ex - by * ey - bz * ez;
+                        self.h_q[4 * k + 1] = br * ex + bx * er + by * ez - bz * ey;
+                        self.h_q[4 * k + 2] = br * ey - bx * ez + by * er + bz * ex;
+                        self.h_q[4 * k + 3] = br * ez + bx * ey - by * ex + bz * er;
+                    }
+                    for (0..m) |mi| {
+                        const am: @Vector(8, f32) = @splat(self.a_buf[mi]);
+                        const qm: @Vector(8, f32) = @splat(self.q_buf[mi]);
+                        const row = H_l[mi * d ..][0..d];
+                        var j: usize = 0;
+                        while (j < d) : (j += 8) {
+                            const dv: @Vector(8, f32) = self.h_q[j..][0..8].*;
+                            const hv: @Vector(8, f32) = row[j..][0..8].*;
+                            const h_new = @mulAdd(@Vector(8, f32), am, dv, hv);
+                            row[j..][0..8].* = h_new;
+                            const yv: @Vector(8, f32) = self.y_buf[j..][0..8].*;
+                            self.y_buf[j..][0..8].* = @mulAdd(@Vector(8, f32), qm, h_new, yv);
+                        }
+                    }
+                } else {
+                    const g = self.ug[d + 2 * m] + bg[0];
+                    const g2 = g * g;
+                    const beta = (2.0 * g2) / (1.0 + g2);
+                    for (0..m) |mi| {
+                        const ba: @Vector(8, f32) = @splat(beta * self.a_buf[mi]);
+                        const qm: @Vector(8, f32) = @splat(self.q_buf[mi]);
+                        const row = H_l[mi * d ..][0..d];
+                        var j: usize = 0;
+                        while (j < d) : (j += 8) {
+                            const uv: @Vector(8, f32) = self.ug[j..][0..8].*;
+                            const kv: @Vector(8, f32) = self.k_buf[j..][0..8].*;
+                            const hv: @Vector(8, f32) = row[j..][0..8].*;
+                            const h_new = @mulAdd(@Vector(8, f32), ba, uv - kv, hv);
+                            row[j..][0..8].* = h_new;
+                            const yv: @Vector(8, f32) = self.y_buf[j..][0..8].*;
+                            self.y_buf[j..][0..8].* = @mulAdd(@Vector(8, f32), qm, h_new, yv);
+                        }
                     }
                 }
                 for (0..d) |i| self.h_q[i] = roundBf16(self.y_buf[i]);
@@ -385,6 +491,8 @@ pub fn main(init: std.process.Init) !void {
     var top_p: f32 = 1.0;
     var seed: u64 = 0x2026_1211;
     var zero_h = false;
+    var quat_1d = false;
+    var quat_2d = false;
 
     var args_it = try init.minimal.args.iterateAllocator(gpa);
     defer args_it.deinit();
@@ -404,13 +512,20 @@ pub fn main(init: std.process.Init) !void {
             seed = try std.fmt.parseInt(u64, args_it.next() orelse return error.MissingArg, 0);
         } else if (std.mem.eql(u8, arg, "--zero-h")) {
             zero_h = true;
+        } else if (std.mem.eql(u8, arg, "--quat-1d")) {
+            quat_1d = true;
+        } else if (std.mem.eql(u8, arg, "--quat-2d")) {
+            quat_2d = true;
+        } else if (std.mem.eql(u8, arg, "--hxh")) {
+            quat_1d = true;
+            quat_2d = true;
         } else {
             std.debug.print("Unknown arg: {s}\n", .{arg});
             return error.UnknownArg;
         }
     }
 
-    var entity = try LivingEntityCpu.loadReadOnly(gpa, ckpt_path, zero_h);
+    var entity = try LivingEntityCpu.loadReadOnly(gpa, ckpt_path, zero_h, quat_1d, quat_2d);
     defer entity.deinit(gpa);
 
     var h_l2: f64 = 0.0;
