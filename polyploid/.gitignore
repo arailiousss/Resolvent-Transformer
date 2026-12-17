@@ -1,0 +1,10 @@
+.zig-cache/
+zig-out/
+eval_data/
+*.v6ckpt
+__pycache__/
+*.pyc
+*.log
+tools/*.py
+
+

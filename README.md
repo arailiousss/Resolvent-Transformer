@@ -10,6 +10,23 @@ A minimal, **pure byte-level, `O(1)`-memory** sequence architecture built from s
 - **Non-Abelian Hurwitz Quaternion dynamics (`1D` `SU(2)` Cayley + `2D` Unitary Quaternion Householder `M = 64`):** Reaches the proven algebraic ceiling of associative normed division algebras (Frobenius 1877, Hurwitz 1898, Adams 1960), giving order-sensitive 3D rotational memory with strictly bounded spectrum ($|\lambda| \le 1$).
 - **Resolvent Muon optimizer (`0` warmup, `0` gradient clipping, `0` Adam rank collapse):** Pairs 5-step Quintic Newton-Schulz orthogonalization ($U V^\top$) on all 2D operators with factored Resolvent Adam on byte embeddings/biases — delivering **`-0.268 BPB`** on Core4 and **`-0.277 BPB`** on Future-OOD over real-valued `ℝ × ℝ` + Resolvent Adam at equal `2.90M` active parameters.
 - **Exact `O(1)` continuous chronological streaming:** A single never-resetting persistent state (`1.06 MB` at `1024×L8`, `8.4 MB` at `2048×L32`) trained online on raw UTF-8 bytes (`0..255`).
+- **Native Polyploid Developmental Scaling ([`polyploid/`](polyploid/README.md)):** Because every 1D layer is a direct sum of independent `SU(2)` rotors ($\mathrm{SU}(2)^{D/8} \oplus \mathrm{SU}(2)^{D/8} = \mathrm{SU}(2)^{D/4}$), `1,024` parallel `39.7K`-parameter embryos evolve with **zero inter-GPU communication** (`5.20s / 50 steps` on 1× RTX 5090, CPU/GPU parity `0.000062 BPB`) and grow algebraically (`64×L2 → 2048×L64`) via polyploid doubling + haploid splicing.
+
+---
+
+## Verified Zero-Leakage `enwik8` & Scaling Receipts (`1× RTX 5090`)
+
+> **Strict Zero-Leakage Protocol ([`polyploid/tools/run_rigorous_enwik8.sh`](polyploid/tools/run_rigorous_enwik8.sh)):** Official Mahoney `enwik8` split (`train = [0..90M]`, `val = [90M..95M]` for all Arena/checkpoint selection, **`test = [95M..100M]` 100% untouched** during all training). Identical `11.21M` (`512×L16×M64`) architecture & `--no-aging` Exact BPTT (`lr = 1.00e-3`), evaluated across all `4,999,968` bytes (`64 KB` windows, `19.2s`).
+
+| Model / Compressor | Data Seen | Total FLOPs (`6·N·D`, incl. ALL 1,024 embryos) | `val_5m.bin` | **All `5M` Untouched `test_5m.bin`** |
+|---|---:|---:|---:|---:|
+| **`gzip` / `bzip2` / `xz` (`lzma`)** | 1 pass | — | — | `2.8211` / `2.2541` / **`2.1711`** |
+| **Unhandicapped Monolithic `512×L16` (`1` pass)** | `90.1 MB` | `6.064 PFLOPs` | `2.1247 BPB` | **`2.2384 BPB`** *(beats `bzip2`)* |
+| **Clean Polyploid `512×L16` (`1` pass)** | **`90.1 MB`** | **`6.912 PFLOPs`** | **`1.9348 BPB`** | **`2.0923 BPB`** *(beats `xz` · matches 3-pass!)* |
+| **Unhandicapped Monolithic `512×L16` (`3` passes)** | `270.3 MB` | `18.191 PFLOPs` | `1.9561 BPB` | **`2.0888 BPB`** *(0-reset: `2.0887`)* |
+
+- **`2.63×` Total FLOP Reduction (`62.0%` FLOPs saved):** 1-pass Polyploid (`6.912 PFLOPs` total including 100% of all `1,024` Arena embryos + Rung 1 + Rung 2) matched 3-pass Monolithic (`18.191 PFLOPs`) across all `5,000,000` untouched test bytes (`2.0923` vs `2.0888 BPB`), beating `gzip`, `bzip2`, and `xz`/`lzma` with zero tokenizer and flat `2.00 MiB` `O(1)` state.
+- **Scale & Multimodal Receipts (1× RTX 5090):** `706.35M` (`2048×L64`) byte-native model (`1.9376 BPB` across 64 domains, **`0.5087 BPB`** WireGuard C) · `88.64M` (`1024×L32`) **zero-codec raw `16 kHz 8-bit μ-law` audio** (`2.8065 BPB`, Pitch Lock `0.18 → 0.31`, pure-Zig SIMD WAV synth) · White-box `SU(2)` circuits (`(` vs `)` inverse rotor `cos = -0.9978` on pure Wikipedia XML, `-1.0000` on code; `178 Hz` female `F0` pitch rotors; `12.63s` utterance clock).
 
 ---
 
