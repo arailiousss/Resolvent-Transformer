@@ -39,4 +39,4 @@ done
 
 echo "[PREP] Initializing 512xL16 (11.21M) random baseline checkpoint (seed=42)..."
 "$ROOT/zig-out/bin/resolvent-poly-fuse" --init-random 512 16 64 "$BDIR/rand_512l16_init.v6ckpt" --seed 42
-echo "[PREP] Ready! Run: ./tools/run_enwik8_bench.sh"
+echo "[PREP] Ready! Run: ./tools/run_rigorous_enwik8.sh"

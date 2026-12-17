@@ -41,10 +41,10 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/resolvent-gpu-arena --verify
 ```
 
-### Reproduce the Exact Mahoney `enwik8` Monolithic vs. Polyploid Benchmark
+### Reproduce the Exact Zero-Leakage Mahoney `enwik8` Benchmark
 ```bash
 ./tools/prep_enwik8.sh
-./tools/run_enwik8_bench.sh
+./tools/run_rigorous_enwik8.sh
 ```
 
 ### Core Binaries
