@@ -206,8 +206,10 @@ pub fn meiosisSplice(pa: *const hxh.HxhModel, pb: *const hxh.HxhModel, dst: *hxh
                         dst.W[d_win + dr_a * D + c] = pa.W[a_win + sr_a * D + map_a[c]];
                         dst.W[d_win + dr_b * D + (hd + c)] = pb.W[b_win + sr_b * D + map_b[c]];
                     }
-                    dst.W[d_bg + part * qd + k] = pa.W[a_bg + part * qd + ra[k]];
-                    dst.W[d_bg + part * qd + hqd + k] = pb.W[b_bg + part * qd + rb[k]];
+                    const v_a = pa.W[a_bg + part * qd + ra[k]];
+                    const v_b = pb.W[b_bg + part * qd + rb[k]];
+                    dst.W[d_bg + part * qd + k] = if (part == 0) @abs(v_a) else v_a;
+                    dst.W[d_bg + part * qd + hqd + k] = if (part == 0) @abs(v_b) else v_b;
                 }
             }
         } else {
@@ -231,7 +233,9 @@ pub fn meiosisSplice(pa: *const hxh.HxhModel, pb: *const hxh.HxhModel, dst: *hxh
                     dst.W[d_win + r * D + c] = 0.5 * pa.W[a_win + r * D + map_a[c]];
                     dst.W[d_win + r * D + (hd + c)] = 0.5 * pb.W[b_win + r * D + map_b[c]];
                 }
-                dst.W[d_bg + qi] = 0.5 * (pa.W[a_bg + qi] + pb.W[b_bg + qi]);
+                const v_a = pa.W[a_bg + qi];
+                const v_b = pb.W[b_bg + qi];
+                dst.W[d_bg + qi] = if (qi == 0) 0.5 * (@abs(v_a) + @abs(v_b)) else 0.5 * (v_a + v_b);
             }
         }
         for (0..hd) |r| {
@@ -295,8 +299,10 @@ pub fn polyploidFuse(src_a: *const hxh.HxhModel, src_b: *const hxh.HxhModel, dst
                             dst.W[d_win + dr_a * db + c] = src_a.W[a_win + sr * ds + c];
                             dst.W[d_win + dr_b * db + (ds + c)] = src_b.W[b_win + sr * ds + c];
                         }
-                        dst.W[dst.n_decay + l * db + part * qdb + k] = src_a.W[src_a.n_decay + l * ds + part * qds + k];
-                        dst.W[dst.n_decay + l * db + part * qdb + qds + k] = src_b.W[src_b.n_decay + l * ds + part * qds + k];
+                        const v_a = src_a.W[src_a.n_decay + l * ds + part * qds + k];
+                        const v_b = src_b.W[src_b.n_decay + l * ds + part * qds + k];
+                        dst.W[dst.n_decay + l * db + part * qdb + k] = if (part == 0) @abs(v_a) else v_a;
+                        dst.W[dst.n_decay + l * db + part * qdb + qds + k] = if (part == 0) @abs(v_b) else v_b;
                     }
                 }
             } else {
@@ -321,7 +327,9 @@ pub fn polyploidFuse(src_a: *const hxh.HxhModel, src_b: *const hxh.HxhModel, dst
                         dst.W[d_win + dr * db + c] = 0.5 * src_a.W[a_win + sr * ds + c];
                         dst.W[d_win + dr * db + (ds + c)] = 0.5 * src_b.W[b_win + sr * ds + c];
                     }
-                    dst.W[dst.n_decay + l * db + qi] = 0.5 * (src_a.W[src_a.n_decay + l * ds + qi] + src_b.W[src_b.n_decay + l * ds + qi]);
+                    const v_a = src_a.W[src_a.n_decay + l * ds + qi];
+                    const v_b = src_b.W[src_b.n_decay + l * ds + qi];
+                    dst.W[dst.n_decay + l * db + qi] = if (qi == 0) 0.5 * (@abs(v_a) + @abs(v_b)) else 0.5 * (v_a + v_b);
                 }
             }
             @memset(dst.W[d_wout .. d_wout + db * db], 0.0);
@@ -336,6 +344,106 @@ pub fn polyploidFuse(src_a: *const hxh.HxhModel, src_b: *const hxh.HxhModel, dst
         } else if (upper_wout_scale != 1.0) {
             for (dst.W[d_wout .. d_wout + db * db]) |*w| w.* *= upper_wout_scale;
         }
+        d_win += d_rows * db;
+    }
+}
+
+/// Vertical + Horizontal Polyploid (H28):
+/// Lower half L0..L/2-1 = lo_a (+) lo_b; Upper half L/2..L-1 = hi_a (+) hi_b (25% pre-trained core at birth!).
+pub fn polyploidFuseVH(
+    lo_a: *const hxh.HxhModel,
+    lo_b: *const hxh.HxhModel,
+    hi_a: *const hxh.HxhModel,
+    hi_b: *const hxh.HxhModel,
+    dst: *hxh.HxhModel,
+) void {
+    polyploidFuse(lo_a, lo_b, dst, 1.0);
+    const ds = hi_a.D;
+    const db = dst.D;
+    const ls = hi_a.L;
+    const lb = dst.L;
+    const ms = hi_a.M;
+    const mb = dst.M;
+    std.debug.assert(lb == 2 * ls and hi_b.D == ds and hi_b.L == ls and hi_b.M == ms);
+
+    // Advance d_win past lower half L0..ls-1
+    var d_win = dst.base_W_in;
+    for (0..ls) |l| {
+        const d_rows: usize = if ((l & 1) == 0) 2 * db else dst.P;
+        d_win += d_rows * db;
+    }
+    var a_win = hi_a.base_W_in;
+    var b_win = hi_b.base_W_in;
+    const inv_sqrt2: f32 = 0.7071067811865475;
+    for (0..ls) |sl| {
+        const l = ls + sl;
+        const is_1d = (sl & 1) == 0;
+        const s_rows: usize = if (is_1d) 2 * ds else hi_a.P;
+        const d_rows: usize = if (is_1d) 2 * db else dst.P;
+        const a_wout = hi_a.base_W_out + sl * ds * ds;
+        const b_wout = hi_b.base_W_out + sl * ds * ds;
+        const d_wout = dst.base_W_out + l * db * db;
+        @memset(dst.W[d_win .. d_win + d_rows * db], 0.0);
+        if (is_1d) {
+            const qds = ds >> 2;
+            const qdb = db >> 2;
+            for (0..ds) |r| {
+                for (0..ds) |c| {
+                    dst.W[d_win + r * db + c] = hi_a.W[a_win + r * ds + c];
+                    dst.W[d_win + (ds + r) * db + (ds + c)] = hi_b.W[b_win + r * ds + c];
+                }
+            }
+            for (0..4) |part| {
+                for (0..qds) |k| {
+                    const sr = ds + part * qds + k;
+                    const dr_a = db + part * qdb + k;
+                    const dr_b = db + part * qdb + qds + k;
+                    for (0..ds) |c| {
+                        dst.W[d_win + dr_a * db + c] = hi_a.W[a_win + sr * ds + c];
+                        dst.W[d_win + dr_b * db + (ds + c)] = hi_b.W[b_win + sr * ds + c];
+                    }
+                    const v_a = hi_a.W[hi_a.n_decay + sl * ds + part * qds + k];
+                    const v_b = hi_b.W[hi_b.n_decay + sl * ds + part * qds + k];
+                    dst.W[dst.n_decay + l * db + part * qdb + k] = if (part == 0) @abs(v_a) else v_a;
+                    dst.W[dst.n_decay + l * db + part * qdb + qds + k] = if (part == 0) @abs(v_b) else v_b;
+                }
+            }
+        } else {
+            for (0..ds) |r| {
+                for (0..ds) |c| {
+                    dst.W[d_win + r * db + c] = hi_a.W[a_win + r * ds + c];
+                    dst.W[d_win + (ds + r) * db + (ds + c)] = hi_b.W[b_win + r * ds + c];
+                }
+            }
+            for (0..ms) |mi| {
+                for (0..ds) |c| {
+                    dst.W[d_win + (db + mi) * db + c] = hi_a.W[a_win + (ds + mi) * ds + c];
+                    dst.W[d_win + (db + ms + mi) * db + (ds + c)] = hi_b.W[b_win + (ds + mi) * ds + c];
+                    dst.W[d_win + (db + mb + mi) * db + c] = hi_a.W[a_win + (ds + ms + mi) * ds + c];
+                    dst.W[d_win + (db + mb + ms + mi) * db + (ds + c)] = hi_b.W[b_win + (ds + ms + mi) * ds + c];
+                }
+            }
+            for (0..4) |qi| {
+                const sr = ds + 2 * ms + qi;
+                const dr = db + 2 * mb + qi;
+                for (0..ds) |c| {
+                    dst.W[d_win + dr * db + c] = 0.5 * hi_a.W[a_win + sr * ds + c];
+                    dst.W[d_win + dr * db + (ds + c)] = 0.5 * hi_b.W[b_win + sr * ds + c];
+                }
+                const v_a = hi_a.W[hi_a.n_decay + sl * ds + qi];
+                const v_b = hi_b.W[hi_b.n_decay + sl * ds + qi];
+                dst.W[dst.n_decay + l * db + qi] = if (qi == 0) 0.5 * (@abs(v_a) + @abs(v_b)) else 0.5 * (v_a + v_b);
+            }
+        }
+        @memset(dst.W[d_wout .. d_wout + db * db], 0.0);
+        for (0..ds) |r| {
+            for (0..ds) |c| {
+                dst.W[d_wout + r * db + c] = hi_a.W[a_wout + r * ds + c] * inv_sqrt2;
+                dst.W[d_wout + (ds + r) * db + (ds + c)] = hi_b.W[b_wout + r * ds + c] * inv_sqrt2;
+            }
+        }
+        a_win += s_rows * ds;
+        b_win += s_rows * ds;
         d_win += d_rows * db;
     }
 }

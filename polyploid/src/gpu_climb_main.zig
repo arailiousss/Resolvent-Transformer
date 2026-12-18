@@ -36,9 +36,10 @@ fn evalBpb(
     seq_buf: []i16,
     tgt_buf: []i32,
     loss_buf: []f32,
+    per_dom: ?[]f64,
 ) f64 {
     var sum_bpb: f64 = 0.0;
-    for (vals) |data| {
+    for (vals, 0..) |data, di| {
         cu.checkCu(cu.cuMemsetD32Async(d_eval_state, 0, @intCast(mod.stateFloatsPerBatch()), eng.stream), "z ev_st");
         const c_aligned = ((data.len - 1) / 32) * 32;
         const c_tot = @min(c_aligned, seq_buf.len);
@@ -54,7 +55,9 @@ fn evalBpb(
             mod.forwardBackwardBatchGpu(eng, seq_buf[0..chunk], tgt_buf[0..chunk], d_eval_state, 1, @intCast(chunk), false, loss_buf[0..chunk], null);
             for (0..chunk) |i| nll += @as(f64, loss_buf[i]);
         }
-        sum_bpb += nll / (@as(f64, @floatFromInt(c_tot)) * std.math.ln2);
+        const dbpb = nll / (@as(f64, @floatFromInt(c_tot)) * std.math.ln2);
+        if (per_dom) |pd| pd[di] = dbpb;
+        sum_bpb += dbpb;
     }
     return sum_bpb / @as(f64, @floatFromInt(vals.len));
 }
@@ -73,8 +76,9 @@ pub fn main(init: std.process.Init) !void {
     var C: u32 = 512;
     var use_fp8 = false;
     var use_nvfp4 = false;
-    var use_uoro = false;
+    var use_uoro = true;
     var use_sleep = false;
+    var use_curriculum = false;
     var no_aging = false;
     var max_steps: usize = 2000;
     var eval_every: usize = 250;
@@ -105,8 +109,12 @@ pub fn main(init: std.process.Init) !void {
             use_nvfp4 = true;
         } else if (std.mem.eql(u8, arg, "--uoro")) {
             use_uoro = true;
+        } else if (std.mem.eql(u8, arg, "--no-uoro")) {
+            use_uoro = false;
         } else if (std.mem.eql(u8, arg, "--sleep")) {
             use_sleep = true;
+        } else if (std.mem.eql(u8, arg, "--curriculum")) {
+            use_curriculum = true;
         } else if (std.mem.eql(u8, arg, "--no-aging")) {
             no_aging = true;
         } else if (std.mem.eql(u8, arg, "--max-steps")) {
@@ -147,7 +155,7 @@ pub fn main(init: std.process.Init) !void {
     const n_dom = niche_ids.items.len;
 
     // Resolve each niche's corpus file path from manifest TSV
-    var niche_paths: [64][]const u8 = @splat("");
+    var niche_paths: [2048][]const u8 = @splat("");
     {
         const mf = try std.Io.Dir.cwd().openFile(io, manifest_path, .{});
         defer mf.close(io);
@@ -170,7 +178,7 @@ pub fn main(init: std.process.Init) !void {
             _ = cols.next();
             const fp = cols.next() orelse continue;
             const nid = try std.fmt.parseInt(usize, nid_s, 10);
-            if (nid < 64) niche_paths[nid] = fp;
+            if (nid < 2048) niche_paths[nid] = fp;
         }
     }
 
@@ -226,6 +234,9 @@ pub fn main(init: std.process.Init) !void {
     //   Muon:          lr_muon = lr * sqrt(R/C) / sqrt(L), lr_wd = lr_muon * wd  (||W||_op,eq = 1/wd)
     //   ResolventAdam: lr_1d   = lr / sqrt(D),             lr_wd = lr_1d * wd
     const lr_base: f32 = if (lr_override > 0.0) lr_override else 1.0e-3;
+    if (lr_override > 0.0 and eval_file_path.len == 0) {
+        std.debug.print("[WARNING] --lr {e:.2} overrides canonical Spectral uP default (1.00e-3)!\n", .{lr_override});
+    }
     const wd: f32 = 0.01;
 
     const m_lay = mslot.MslotLayout.computeFull(D, L, M, null, true);
@@ -247,7 +258,11 @@ pub fn main(init: std.process.Init) !void {
     } else if (use_fp8 and D >= 256) {
         mod.enableFp8(&eng);
     }
-    if (use_uoro) mod.enableUoro(&eng, B);
+    if (use_uoro) {
+        mod.enableUoro(&eng, B);
+    } else if (eval_file_path.len == 0) {
+        std.debug.print("[WARNING] --no-uoro disabled online RTRL cross-chunk credit assignment! Long-horizon credit past C={d} is truncated (verified -0.0078 VAL / -0.0040 5M BPB gain with UORO ON).\n", .{C});
+    }
 
     // Upload Polyploid weights into GPU (F32 + BF16 mirror) & zero optimizer state
     cu.checkCu(cu.cuMemcpyHtoD_v2(mod.d_W_f32, ck.W.ptr, ck.W.len * @sizeOf(f32)), "upload W_f32");
@@ -341,7 +356,16 @@ pub fn main(init: std.process.Init) !void {
     const eval_loss = try gpa.alloc(f32, va_len);
     defer gpa.free(eval_loss);
 
-    const v0 = evalBpb(&mod, &eng, d_eval_state, vas, eval_seq, eval_tgt, eval_loss);
+    const prev_dom_bpb = try gpa.alloc(f64, n_dom);
+    defer gpa.free(prev_dom_bpb);
+    const cur_dom_bpb = try gpa.alloc(f64, n_dom);
+    defer gpa.free(cur_dom_bpb);
+    const dom_vel = try gpa.alloc(f64, n_dom);
+    defer gpa.free(dom_vel);
+    @memset(dom_vel, 1.0);
+
+    const v0 = evalBpb(&mod, &eng, d_eval_state, vas, eval_seq, eval_tgt, eval_loss, prev_dom_bpb);
+    @memcpy(cur_dom_bpb, prev_dom_bpb);
     std.debug.print("[GPU-CLIMB] {s} (D={d} L={d} M={d}, {d:.2}M) | {d} doms | B={d}xC={d} | lr_uP={e:.2} | step0 VAL={d:.4}\n", .{
         out_path, D, L, M, @as(f64, @floatFromInt(m_lay.n_total)) / 1.0e6, n_dom, B, C, lr_base, v0,
     });
@@ -417,7 +441,14 @@ pub fn main(init: std.process.Init) !void {
                 } else if (n_dom > n_awake) {
                     // Save current domain's cursor (wrapping only at d_tr_len) and resume next domain's cursor!
                     dom_cursor[lane_dom[bi]] = if (pos + @as(usize, C) + 2 > d_tr_len) 0 else pos;
-                    lane_dom[bi] = (lane_dom[bi] + n_awake) % n_dom;
+                    if (use_curriculum) {
+                        // H26: Reducible-Surprise tournament selection over domain learning velocity!
+                        const c1 = sleep_rng.uintLessThan(usize, n_dom);
+                        const c2 = sleep_rng.uintLessThan(usize, n_dom);
+                        lane_dom[bi] = if (dom_vel[c1] >= dom_vel[c2]) c1 else c2;
+                    } else {
+                        lane_dom[bi] = (lane_dom[bi] + n_awake) % n_dom;
+                    }
                     pos = dom_cursor[lane_dom[bi]];
                 } else {
                     pos = 0;
@@ -462,7 +493,14 @@ pub fn main(init: std.process.Init) !void {
         _ = mod.stepTrainBatchPipeAsyncGpu(&eng, seq_buf, tgt_buf, d_batch_state, B, C, cur_lr, 0.9, 0.999, 1.0e-8, wd, 1.0, do_log);
 
         if (do_log) {
-            const v = evalBpb(&mod, &eng, d_eval_state, vas, eval_seq, eval_tgt, eval_loss);
+            const v = evalBpb(&mod, &eng, d_eval_state, vas, eval_seq, eval_tgt, eval_loss, cur_dom_bpb);
+            if (use_curriculum) {
+                for (0..n_dom) |di| {
+                    const gain = @max(0.01, prev_dom_bpb[di] - cur_dom_bpb[di]);
+                    dom_vel[di] = 0.5 * dom_vel[di] + 0.5 * gain;
+                    prev_dom_bpb[di] = cur_dom_bpb[di];
+                }
+            }
             const dt_s = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).nanoseconds - t0_ns)) / 1.0e9;
             if (v + 0.002 < best_val) {
                 best_val = v;

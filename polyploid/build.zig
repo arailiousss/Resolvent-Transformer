@@ -196,6 +196,14 @@ pub fn build(b: *std.Build) void {
     assemble_arena_cubin.addArg("-o");
     const arena_cubin = assemble_arena_cubin.addOutputFileArg("arena_sm120a.cubin");
 
+    const emit_arena256_ptx = b.addSystemCommand(&.{ b.graph.zig_exe, "build-obj", "-target", "nvptx64-cuda", "-mcpu", gpu_arch, "-O", "ReleaseFast", "-fno-emit-bin" });
+    emit_arena256_ptx.addFileArg(b.path("src/kernels_arena256_sm120a.zig"));
+    const arena256_ptx = emit_arena256_ptx.addPrefixedOutputFileArg("-femit-asm=", "arena256_sm120a.ptx");
+    const assemble_arena256_cubin = b.addSystemCommand(&.{ ptxas_opt, b.fmt("-arch={s}", .{gpu_arch}), "-O3" });
+    assemble_arena256_cubin.addFileArg(arena256_ptx);
+    assemble_arena256_cubin.addArg("-o");
+    const arena256_cubin = assemble_arena256_cubin.addOutputFileArg("arena256_sm120a.cubin");
+
     const gpu_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_arena_main.zig"),
         .target = target,
@@ -203,7 +211,12 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     gpu_mod.addAnonymousImport("arena_cubin", .{ .root_source_file = arena_cubin });
+    gpu_mod.addAnonymousImport("arena256_cubin", .{ .root_source_file = arena256_cubin });
+    gpu_mod.addLibraryPath(.{ .cwd_relative = "/usr/lib" });
+    gpu_mod.addLibraryPath(.{ .cwd_relative = cublas_dir });
+    gpu_mod.addRPath(.{ .cwd_relative = cublas_dir });
     gpu_mod.linkSystemLibrary("cuda", .{});
+    if (cublas_so) |so| gpu_mod.addObjectFile(.{ .cwd_relative = b.fmt("{s}/{s}", .{ cublas_dir, so }) }) else gpu_mod.linkSystemLibrary("cublas", .{});
     const gpu_exe = b.addExecutable(.{
         .name = "resolvent-gpu-arena",
         .root_module = gpu_mod,
